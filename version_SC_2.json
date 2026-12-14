@@ -1,7 +1,7 @@
 {
-    "version": "1.1.77",
+    "version": "1.1.79",
     "hw": "SC_2",
     "url": "https://raw.githubusercontent.com/RotosisRobotics/RotosisEVSE/main/firmware/uzaktanotali_sc2.bin",
-    "size": 1275328,
-    "sha256": "36f5fbb780067cc5bec2da92f2c0793224d3c24f031659690d61beb3338d90a0"
+    "size": 1313904,
+    "sha256": "bc0888aea897b3e5402672e04eb6203a0849c63b1d9eeb0e9f07e0942af5ecbf"
 }
