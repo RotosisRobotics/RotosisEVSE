@@ -15,6 +15,7 @@
 #include "net/web_ui.h"
 #include "net/cloud_client.h"
 #include "net/schedule.h"
+#include "net/wg_tunnel.h"
 #include "ui/oled_ui.h"
 #include "io/current_sensor.h"
 #include "OTA_Manager.h"
@@ -614,6 +615,7 @@ void setup()
   wake_cfg_init(); // arac uyandirma ayari (NVS), /api/wake
   web_init();
   cloud_init();   // sarj sunucusu istemcisi (anahtar yoksa kapali)
+  wg_init();      // WireGuard tuneli (varsayilan kapali; ayri gorev, ana donguyu bloklamaz)
   OTA_Manager::begin(kOtaManifestUrl, kOtaAutoCheckIntervalMs, kGitHubFingerprint);
 
   // OLED

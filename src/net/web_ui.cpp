@@ -29,6 +29,7 @@
 #include "auth.h"
 #include "cloud_client.h"
 #include "schedule.h"
+#include "wg_tunnel.h"
 
 // Bu dosya 4 ana parcadan olusur:
 // 1) Wi-Fi / OTA yardimcilari
@@ -1099,7 +1100,7 @@ static const char MANIFEST_JSON[] PROGMEM = R"JSON(
 )JSON";
 
 static const char SERVICE_WORKER_JS[] PROGMEM = R"JS(
-const CACHE_NAME = "evse-pwa-v11";
+const CACHE_NAME = "evse-pwa-v12";
 const ASSETS = ["/", "/manifest.json", "/app-icon.svg", "/vehicle-top-art.svg", "/togg-arac-v2.webp"];
 
 self.addEventListener("install", (event) => {
@@ -1452,6 +1453,20 @@ tr:last-child td{border-bottom:0}
     <div class="f" data-f="wakeMax|En çok deneme||3;wakeWait|C bekleme|sn|25;wakeB1|B1 süresi|ms|4000;wakeF|F süresi|ms|3000;wakeP5|%5 PWM süresi|ms|3000;wakeEF|E/F süresi|ms|2000"></div>
     <div class="satir"><button onclick="wakeSave()">Kaydet</button></div>
     <p class="not" style="margin:10px 0 0">Liste bitince son yöntem tekrarlanır. Durum: <span id="wakeNow">-</span></p></div>
+  <div class="kart genis" id="wgBox"><h2>WireGuard tüneli <span class="s rozet" id="wgTag">-</span></h2>
+    <p class="not">Yalnız tünel ağı (AllowedIPs) için; bulut ve internet Wi-Fi'den gider. Varsayılan parola duruyorsa tünel açılmaz. Özel anahtar geri gösterilmez: boş bırakılırsa kayıtlı anahtar korunur.</p>
+    <label class="ck"><input type="checkbox" id="wgOn">Tünel açık</label>
+    <div class="f">
+      <div><label for="wgPriv">Cihaz özel anahtarı <span id="wgPrivSet"></span></label><input id="wgPriv" type="password" autocomplete="off" spellcheck="false" maxlength="44" placeholder="boş = değiştirme"></div>
+      <div><label for="wgPub">Sunucu açık anahtarı</label><input id="wgPub" spellcheck="false" maxlength="44"></div>
+      <div><label for="wgAddr">Tünel adresi</label><input id="wgAddr" spellcheck="false" maxlength="15" placeholder="10.77.0.10"></div>
+      <div><label for="wgEp">Uç nokta</label><input id="wgEp" spellcheck="false" maxlength="63" placeholder="130.162.224.213"></div>
+      <div><label for="wgPort">Port</label><input id="wgPort" type="number" min="1" max="65535" placeholder="51820"></div>
+      <div><label for="wgAllow">AllowedIPs</label><input id="wgAllow" spellcheck="false" maxlength="18" placeholder="10.77.0.0/24"></div>
+      <div><label for="wgKa">Keepalive (sn)</label><input id="wgKa" type="number" min="0" max="3600" placeholder="25"></div>
+    </div>
+    <div class="satir"><button onclick="wgSave()">Kaydet</button></div>
+    <p class="not" style="margin:10px 0 0">Durum: <span id="wgNow">-</span></p></div>
 </div>
 </section>
 
@@ -1598,7 +1613,7 @@ const SECS=['liveCard','statusCard','calibrationCard','wifiCard','otaCard'];
 const HASH={live:'liveCard',admin:'liveCard',status:'statusCard',settings:'calibrationCard',calibration:'calibrationCard',wifi:'wifiCard',ota:'otaCard'};
 function showPage(id){SECS.forEach(s=>$(s).classList.toggle('on',s===id));
   document.querySelectorAll('a.nav').forEach(a=>a.classList.toggle('active',a.dataset.s===id));
-  if(id==='statusCard')loadHistory();if(id==='calibrationCard'){loadWake();loadFull();}scrollTo(0,0);}
+  if(id==='statusCard')loadHistory();if(id==='calibrationCard'){loadWake();loadFull();loadWg();}scrollTo(0,0);}
 function applyPageMode(){const m=PAGE_MODE.indexOf('__')===0?'admin':PAGE_MODE;showPage(HASH[location.hash.slice(1)]||HASH[m]||'liveCard');}
 addEventListener('hashchange',()=>{if(TOK)applyPageMode();});
 function refreshAll(){const b=$('refreshBtn');b.classList.add('spin');pull(true);if($('statusCard').classList.contains('on'))loadHistory();setTimeout(()=>b.classList.remove('spin'),800);}
@@ -1737,6 +1752,19 @@ function fullPost(b,msg){return api('/api/full',{method:'POST',headers:{'Content
 function fullSave(){fullPost({on:$('fullOn').checked,sec:Math.round(num($('fullSec').value)),wh:Math.round(num($('fullWh').value)),n:Math.round(num($('fullN').value))},'Dolu araç ayarı kaydedildi');}
 function fullClear(){fullPost({clear:true},'Kilit kaldırıldı');}
 
+/* --- WireGuard (/api/wg) --- ozel anahtar hic doldurulmaz/gosterilmez */
+let wgDirty=false;
+['wgOn','wgPriv','wgPub','wgAddr','wgEp','wgPort','wgAllow','wgKa'].forEach(i=>$(i).addEventListener('input',()=>{wgDirty=true;}));
+function renderWg(w,force){if(!w)return;const tg=$('wgTag');tg.className='s rozet '+(w.on?(w.up?'iyi':'uyari'):'');tg.textContent=w.on?(w.up?'Bağlı':'Açık'):'Kapalı';
+  T('wgNow',w.phase+(w.up?' · '+w.upSec+' sn':'')+(w.defaultPassword?' · önce panel parolasını değiştirin':''));T('wgPrivSet',w.privSet?'(kayıtlı)':'(yok)');
+  if(wgDirty&&!force)return;setInput('wgOn',!!w.on,true);setInput('wgPriv','',true);setInput('wgPub',w.peerPub||'',true);setInput('wgAddr',w.address||'',true);
+  setInput('wgEp',w.endpoint||'',true);setInput('wgPort',w.port||51820,true);setInput('wgAllow',w.allowed||'10.77.0.0/24',true);setInput('wgKa',w.keepalive,true);}
+function loadWg(){getJSON('/api/wg').then(w=>renderWg(w,false)).catch(()=>{});}
+function wgSave(){const b={on:$('wgOn').checked,peerPub:$('wgPub').value.trim(),address:$('wgAddr').value.trim(),endpoint:$('wgEp').value.trim(),
+  port:Math.round(num($('wgPort').value)),allowed:$('wgAllow').value.trim(),keepalive:Math.round(num($('wgKa').value))};
+  const pk=$('wgPriv').value.trim();if(pk)b.privKey=pk;
+  api('/api/wg',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)})
+  .then(x=>x.json().catch(()=>({})).then(j=>{if(!x.ok)throw new Error(j.error||('HTTP '+x.status));$('wgPriv').value='';wgDirty=false;renderWg(j,true);toast('Tünel ayarı kaydedildi');})).catch(e=>toast(e.message));}
 /* --- Arac uyandirma (/api/wake) --- */
 let wakeDirty=false;
 ['wakeOn','wakeSeq','wakeMax','wakeWait','wakeB1','wakeF','wakeP5','wakeEF','wakePreset'].forEach(i=>$(i).addEventListener('input',()=>{wakeDirty=true;}));
@@ -3090,6 +3118,63 @@ static void handleApiWakePost() {
   noteHttpResponseSent();
 }
 
+// GET /api/wg (Bearer) -> WireGuard ayari + durum (ozel anahtar ASLA donmez, yalniz privSet)
+// POST /api/wg {on?, privKey?, clearPrivKey?, peerPub?, address?, endpoint?, port?, allowed?, keepalive?}
+static void handleApiWgGet() {
+  noteWebActivity();
+  if (!requireAdminAuth()) return;
+  char out[512];
+  wg_status_json(out, sizeof(out));
+  sendJsonNoStore(200, out[0] ? out : "{}");
+  noteHttpResponseSent();
+}
+
+static void handleApiWgPost() {
+  noteWebActivity();
+  if (!requireAdminAuth()) return;
+  const String& body = server.arg("plain");
+  StaticJsonDocument<768> doc;
+  if (body.length() == 0 || body.length() > 600 || deserializeJson(doc, body) != DeserializationError::Ok ||
+      !doc.is<JsonObject>()) {
+    sendJsonNoStore(400, "{\"error\":\"Gecersiz istek\"}");
+    return;
+  }
+  WgCfgChange ch;
+  JsonVariant v = doc["on"];
+  if (!v.isNull()) {
+    if (!v.is<bool>()) { sendJsonNoStore(400, "{\"error\":\"on true/false olmali\"}"); return; }
+    ch.on = v.as<bool>() ? 1 : 0;
+  }
+  struct { const char* key; const char** dst; } strs[] = {
+    {"privKey", &ch.privKey}, {"peerPub", &ch.peerPub}, {"address", &ch.address},
+    {"endpoint", &ch.endpoint}, {"allowed", &ch.allowed},
+  };
+  for (auto& s : strs) {
+    v = doc[s.key];
+    if (v.isNull()) continue;
+    if (!v.is<const char*>()) { String o = String("{\"error\":\"") + s.key + " metin olmali\"}"; sendJsonNoStore(400, o); return; }
+    *s.dst = v.as<const char*>();
+  }
+  ch.clearPrivKey = doc["clearPrivKey"] | false;
+  v = doc["port"];
+  if (!v.isNull()) { if (!v.is<long>()) { sendJsonNoStore(400, "{\"error\":\"port sayi olmali\"}"); return; } ch.port = (int32_t)v.as<long>(); }
+  v = doc["keepalive"];
+  if (!v.isNull()) { if (!v.is<long>() || v.as<long>() < 0) { sendJsonNoStore(400, "{\"error\":\"keepalive sayi olmali\"}"); return; } ch.keepalive = (int32_t)v.as<long>(); }
+  const char* err = "";
+  bool ok = wg_apply_config(ch, &err);
+  // Ozel anahtar gecici JSON tamponundan silinsin
+  doc.clear();
+  if (!ok) {
+    String out = String("{\"error\":\"") + err + "\"}";
+    sendJsonNoStore(400, out);
+    return;
+  }
+  char out[512];
+  wg_status_json(out, sizeof(out));
+  sendJsonNoStore(200, out[0] ? out : "{}");
+  noteHttpResponseSent();
+}
+
 static void handleApiFullGet() {
   noteWebActivity();
   if (!requireAdminAuth()) return;
@@ -3252,6 +3337,8 @@ void web_init() {
   server.on("/api/full", HTTP_POST, handleApiFullPost);
   server.on("/api/wake", HTTP_GET, handleApiWakeGet);
   server.on("/api/wake", HTTP_POST, handleApiWakePost);
+  server.on("/api/wg", HTTP_GET, handleApiWgGet);
+  server.on("/api/wg", HTTP_POST, handleApiWgPost);
   server.on("/status_public", HTTP_GET, handleStatusPublic);
   server.on("/status", HTTP_GET, handleStatus);
   server.on("/history", HTTP_GET, handleHistory);
