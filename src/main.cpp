@@ -246,25 +246,8 @@ static void handleRescueFallbackIfNeeded()
   sQuickResetClearArmed = (!runningFactory && quickResetStreak > 0);
   sQuickResetClearStartMs = millis();
 
-  if (failCount >= kMaxConsecutiveWdtResets && switchBootToFactory()) {
-    prefs.putUChar("wdt_cnt", 0);
-    prefs.end();
-    LogOut.println("[BOOTCTL] 3x WDT reset algilandi, factory secildi");
-    delay(50);
-    esp_restart();
-  }
-
-  if (!runningFactory &&
-      quickResetStreak >= kQuickResetFactoryThreshold &&
-      switchBootToFactory()) {
-    prefs.putUChar("rst_streak", 0);
-    prefs.end();
-    sQuickResetBootStreak = 0;
-    sQuickResetClearArmed = false;
-    LogOut.printf("[BOOTCTL] %u hizli reset algilandi, factory secildi\n", quickResetStreak);
-    delay(50);
-    esp_restart();
-  }
+  // v1.1.80: otomatik fabrika donusu YOK (enerji kesilmesi / WDT sayaci yalniz tani icin tutulur).
+  // Fabrikaya donus yalniz BOOT butonu (10 sn) ya da paneldeki "Fabrikaya don" ile.
 
   prefs.end();
 }
