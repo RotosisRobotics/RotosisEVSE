@@ -160,7 +160,8 @@ static void test_parse_response() {
   const char* e = "{\"ok\":true,\"t\":1,\"cmd\":{\"id\":43,\"type\":\"set_limit\",\"payload\":{\"a\":16}}}";
   TEST_ASSERT_TRUE(parse_poll_response(e, strlen(e), r));
   TEST_ASSERT_TRUE(r.type == CmdType::SetLimit);
-  const char* f = "{\"ok\":true,\"t\":1,\"cmd\":{\"id\":44,\"type\":\"reboot\"}}";
+  // 1.1.76'dan beri "reboot" taninir (test_parse_reboot_and_log); bilinmeyen tip ornegi:
+  const char* f = "{\"ok\":true,\"t\":1,\"cmd\":{\"id\":44,\"type\":\"format_flash\"}}";
   TEST_ASSERT_TRUE(parse_poll_response(f, strlen(f), r));
   TEST_ASSERT_TRUE(r.type == CmdType::Unknown);
 
@@ -606,8 +607,197 @@ static void test_sched_blob_roundtrip() {
   TEST_ASSERT_FALSE(deserialize(blob, sizeof(blob), &r));
 }
 
+// ---------------- Uzaktan bakim (fw 1.1.76) ----------------
+
+static void test_parse_calib_valid_and_ranges() {
+  PollResponse r;
+  const char* ok =
+      "{\"ok\":true,\"t\":1797000000,\"cmd\":{\"id\":1797000123,\"type\":\"calib\",\"payload\":"
+      "{\"icalA\":29.5,\"icalB\":30.25,\"icalC\":80,\"ioffA\":-10,\"ioffB\":0.4,\"ioffC\":10}},"
+      "\"activeSession\":false,\"sessionId\":null}";
+  TEST_ASSERT_TRUE(parse_poll_response(ok, strlen(ok), r));
+  TEST_ASSERT_TRUE(r.hasCmd);
+  TEST_ASSERT_TRUE(r.cmdId == 1797000123LL);
+  TEST_ASSERT_EQUAL_INT((int)CmdType::Calib, (int)r.type);
+  TEST_ASSERT_TRUE(r.calib.valid);
+  for (int i = 0; i < kCalibFields; ++i) TEST_ASSERT_TRUE(r.calib.has[i]);
+  TEST_ASSERT_FLOAT_WITHIN(0.0001f, 29.5f, r.calib.v[0]);
+  TEST_ASSERT_FLOAT_WITHIN(0.0001f, 30.25f, r.calib.v[1]);
+  TEST_ASSERT_FLOAT_WITHIN(0.0001f, -10.0f, r.calib.v[3]);
+  TEST_ASSERT_TRUE(r.hasSession);  // seans alani da hala ayristiriliyor
+
+  // Kismi: yalniz verilen alan
+  const char* part = "{\"ok\":true,\"t\":1,\"cmd\":{\"id\":1000000001,\"type\":\"calib\",\"payload\":{\"icalB\":12}}}";
+  TEST_ASSERT_TRUE(parse_poll_response(part, strlen(part), r));
+  TEST_ASSERT_TRUE(r.calib.valid);
+  TEST_ASSERT_FALSE(r.calib.has[0]);
+  TEST_ASSERT_TRUE(r.calib.has[1]);
+
+  // Gecersizler: komut yine ayristirilir (ack ok=false gidebilsin) ama valid=false
+  const char* bad[] = {
+      "{\"ok\":true,\"t\":1,\"cmd\":{\"id\":1000000002,\"type\":\"calib\",\"payload\":{\"icalA\":0.5}}}",
+      "{\"ok\":true,\"t\":1,\"cmd\":{\"id\":1000000002,\"type\":\"calib\",\"payload\":{\"icalA\":80.5}}}",
+      "{\"ok\":true,\"t\":1,\"cmd\":{\"id\":1000000002,\"type\":\"calib\",\"payload\":{\"ioffC\":-10.01}}}",
+      "{\"ok\":true,\"t\":1,\"cmd\":{\"id\":1000000002,\"type\":\"calib\",\"payload\":{\"icalA\":\"30\"}}}",
+      "{\"ok\":true,\"t\":1,\"cmd\":{\"id\":1000000002,\"type\":\"calib\",\"payload\":{\"icalA\":30,\"rm\":1}}}",
+      "{\"ok\":true,\"t\":1,\"cmd\":{\"id\":1000000002,\"type\":\"calib\",\"payload\":{}}}",
+      "{\"ok\":true,\"t\":1,\"cmd\":{\"id\":1000000002,\"type\":\"calib\",\"payload\":null}}",
+      "{\"ok\":true,\"t\":1,\"cmd\":{\"id\":1000000002,\"type\":\"calib\",\"payload\":[30]}}",
+  };
+  for (const char* b : bad) {
+    TEST_ASSERT_TRUE_MESSAGE(parse_poll_response(b, strlen(b), r), b);
+    TEST_ASSERT_TRUE(r.hasCmd);
+    TEST_ASSERT_EQUAL_INT((int)CmdType::Calib, (int)r.type);
+    TEST_ASSERT_FALSE_MESSAGE(r.calib.valid, b);
+  }
+  TEST_ASSERT_TRUE(calib_in_range(0, 1.0f));
+  TEST_ASSERT_FALSE(calib_in_range(0, 0.999f));
+  TEST_ASSERT_TRUE(calib_in_range(5, -10.0f));
+  TEST_ASSERT_FALSE(calib_in_range(6, 1.0f));
+  TEST_ASSERT_EQUAL_STRING("ioffC", calib_key(5));
+}
+
+static void test_parse_reboot_and_log() {
+  PollResponse r;
+  const char* rb = "{\"ok\":true,\"t\":1,\"cmd\":{\"id\":1797000200,\"type\":\"reboot\",\"payload\":null}}";
+  TEST_ASSERT_TRUE(parse_poll_response(rb, strlen(rb), r));
+  TEST_ASSERT_EQUAL_INT((int)CmdType::Reboot, (int)r.type);
+  TEST_ASSERT_EQUAL_STRING("reboot", cmd_type_name(r.type));
+  const char* lg = "{\"ok\":true,\"t\":1,\"cmd\":{\"id\":1797000201,\"type\":\"log\",\"payload\":{\"since\":42}}}";
+  TEST_ASSERT_TRUE(parse_poll_response(lg, strlen(lg), r));
+  TEST_ASSERT_EQUAL_INT((int)CmdType::Log, (int)r.type);
+  TEST_ASSERT_EQUAL_UINT32(42, r.logSince);
+  const char* lg2 = "{\"ok\":true,\"t\":1,\"cmd\":{\"id\":1797000202,\"type\":\"log\",\"payload\":{\"since\":-5}}}";
+  TEST_ASSERT_TRUE(parse_poll_response(lg2, strlen(lg2), r));
+  TEST_ASSERT_EQUAL_UINT32(0, r.logSince);
+  // Bilinmeyen tip: Unknown (ack ok=false), eski davranis
+  const char* un = "{\"ok\":true,\"t\":1,\"cmd\":{\"id\":5,\"type\":\"factory_reset\",\"payload\":null}}";
+  TEST_ASSERT_TRUE(parse_poll_response(un, strlen(un), r));
+  TEST_ASSERT_EQUAL_INT((int)CmdType::Unknown, (int)r.type);
+}
+
+static void test_maint_command_applied_once() {
+  // Ayni bakim komutu (yeniden gonderim / yeniden baslama sonrasi) ikinci kez uygulanmaz.
+  CommandTracker tr;
+  const int64_t id = 1797000300LL;
+  TEST_ASSERT_EQUAL_INT((int)CommandTracker::Decision::Apply, (int)tr.on_command(id));
+  TEST_ASSERT_EQUAL_INT((int)CommandTracker::Decision::InFlight, (int)tr.on_command(id));
+  tr.on_applied(id, true);
+  TEST_ASSERT_EQUAL_INT((int)CommandTracker::Decision::ReAck, (int)tr.on_command(id));
+  CommandTracker after;  // yeniden baslama: NVS'den geri yukleme
+  after.restore(true, id, true);
+  TEST_ASSERT_EQUAL_INT((int)CommandTracker::Decision::ReAck, (int)after.on_command(id));
+  TEST_ASSERT_TRUE(after.pending_ack().has && after.pending_ack().ok);
+}
+
+static void test_reboot_allowed() {
+  TEST_ASSERT_TRUE(reboot_allowed('A', true, kRebootMinUptimeMs));
+  TEST_ASSERT_TRUE(reboot_allowed('B', true, 3600000));
+  TEST_ASSERT_TRUE(reboot_allowed('F', true, 3600000));
+  TEST_ASSERT_FALSE(reboot_allowed('C', true, 3600000));   // sarj
+  TEST_ASSERT_FALSE(reboot_allowed('D', true, 3600000));
+  TEST_ASSERT_FALSE(reboot_allowed('B', false, 3600000));  // kontaktor kapali
+  TEST_ASSERT_FALSE(reboot_allowed('A', true, kRebootMinUptimeMs - 1));  // yeni acildi
+}
+
+static void test_diag_and_escape() {
+  char out[256];
+  Diag d;
+  d.rst = "BROWNOUT";
+  d.rssi = -71;
+  d.rssiValid = true;
+  d.upSec = 42;
+  d.bootId = 0xA1B2C3D4u;
+  int n = build_diag_json(out, sizeof(out), d);
+  TEST_ASSERT_TRUE(n > 0);
+  TEST_ASSERT_EQUAL_STRING(
+      ",\"diag\":{\"rst\":\"BROWNOUT\",\"rssi\":-71,\"up\":42,\"boot\":\"a1b2c3d4\",\"caps\":[\"calib\",\"reboot\",\"log\"]}",
+      out);
+  d.rst = "x\"y";  // guvensiz -> UNKNOWN
+  d.rssiValid = false;
+  TEST_ASSERT_TRUE(build_diag_json(out, sizeof(out), d) > 0);
+  TEST_ASSERT_NOT_NULL(strstr(out, "\"rst\":\"UNKNOWN\",\"rssi\":null"));
+  TEST_ASSERT_EQUAL_INT(-1, build_diag_json(out, 20, d));
+  TEST_ASSERT_EQUAL_STRING("", out);
+
+  char e[32];
+  const char* s = "a\"b\\c\x01\xC3\xBC";
+  TEST_ASSERT_EQUAL_INT(15, json_escape(e, sizeof(e), s, strlen(s)));
+  TEST_ASSERT_EQUAL_STRING("a\\\"b\\\\c\\u0001??", e);
+  TEST_ASSERT_EQUAL_INT(-1, json_escape(e, 4, "abcd", 4));
+}
+
+static void test_build_log_json() {
+  const char* ring = "7 [1.000] [BOOT] RotosisEVSE v1.1.76, reset=BROWNOUT(15)\n8 [2.000] ikinci \"satir\"\n9 [3.000] ucuncu\n";
+  char out[512];
+  uint32_t last = 6;
+  int n = build_log_json(out, sizeof(out), ring, strlen(ring), 40, &last);
+  TEST_ASSERT_TRUE(n > 0);
+  TEST_ASSERT_EQUAL_UINT32(9, last);
+  TEST_ASSERT_EQUAL_STRING(
+      ",\"log\":{\"from\":7,\"lines\":[\"[1.000] [BOOT] RotosisEVSE v1.1.76, reset=BROWNOUT(15)\","
+      "\"[2.000] ikinci \\\"satir\\\"\",\"[3.000] ucuncu\"]}",
+      out);
+  // Gecerli JSON (govdeye eklenince) ve sunucu bicimi
+  char body[1024];
+  snprintf(body, sizeof(body), "{\"x\":1%s}", out);
+  StaticJsonDocument<1024> doc;
+  TEST_ASSERT_TRUE(deserializeJson(doc, body) == DeserializationError::Ok);
+  TEST_ASSERT_EQUAL_INT(7, doc["log"]["from"].as<int>());
+  TEST_ASSERT_EQUAL_STRING("[2.000] ikinci \"satir\"", doc["log"]["lines"][1].as<const char*>());
+
+  // maxLines siniri
+  last = 0;
+  build_log_json(out, sizeof(out), ring, strlen(ring), 2, &last);
+  TEST_ASSERT_EQUAL_UINT32(8, last);
+  // Yer siniri: yalniz sigan satirlar; ilk satir cok uzunsa kirpilir ama ilerler
+  last = 0;
+  n = build_log_json(out, 70, ring, strlen(ring), 40, &last);
+  TEST_ASSERT_TRUE(n > 0 && n < 70);
+  TEST_ASSERT_EQUAL_UINT32(7, last);
+  TEST_ASSERT_EQUAL_INT((int)strlen(out), n);
+  // Bos / bozuk girdi
+  last = 5;
+  TEST_ASSERT_EQUAL_INT(0, build_log_json(out, sizeof(out), "", 0, 40, &last));
+  TEST_ASSERT_EQUAL_INT(0, build_log_json(out, sizeof(out), "bozuk\n", 6, 40, &last));
+  TEST_ASSERT_EQUAL_UINT32(5, last);
+  TEST_ASSERT_EQUAL_STRING("", out);
+}
+
+static void test_build_json_extra_and_compat() {
+  Telemetry t;
+  t.state = 'B';
+  Ack none;
+  char a[1024], b[1024];
+  int n1 = build_poll_json(a, sizeof(a), "553B88", kTestSecret, t, "1.1.76", none);
+  int n2 = build_poll_json(b, sizeof(b), "553B88", kTestSecret, t, "1.1.76", none, nullptr);
+  TEST_ASSERT_TRUE(n1 > 0);
+  TEST_ASSERT_EQUAL_INT(n1, n2);
+  TEST_ASSERT_EQUAL_STRING(a, b);  // extra yoksa eski govdeyle birebir ayni
+  Ack ack;
+  ack.has = true;
+  ack.id = 1797000123LL;
+  ack.ok = true;
+  int n3 = build_poll_json(b, sizeof(b), "553B88", kTestSecret, t, "1.1.76", ack, ",\"diag\":{\"rst\":\"SW\"}");
+  TEST_ASSERT_TRUE(n3 > n1);
+  StaticJsonDocument<1024> doc;
+  TEST_ASSERT_TRUE(deserializeJson(doc, b) == DeserializationError::Ok);
+  TEST_ASSERT_EQUAL_STRING("SW", doc["diag"]["rst"].as<const char*>());
+  TEST_ASSERT_TRUE(doc["ackId"].as<int64_t>() == 1797000123LL);
+  TEST_ASSERT_TRUE(doc["ackOk"].as<bool>());
+  // Tampon yetmezse -1 (cihaz extrasiz yeniden dener)
+  TEST_ASSERT_EQUAL_INT(-1, build_poll_json(b, (size_t)n1 + 5, "553B88", kTestSecret, t, "1.1.76", none, ",\"diag\":{\"rst\":\"SW\"}"));
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
+  RUN_TEST(test_parse_calib_valid_and_ranges);
+  RUN_TEST(test_parse_reboot_and_log);
+  RUN_TEST(test_maint_command_applied_once);
+  RUN_TEST(test_reboot_allowed);
+  RUN_TEST(test_diag_and_escape);
+  RUN_TEST(test_build_log_json);
+  RUN_TEST(test_build_json_extra_and_compat);
   RUN_TEST(test_backoff);
   RUN_TEST(test_config_validation);
   RUN_TEST(test_build_json_basic_and_ack);

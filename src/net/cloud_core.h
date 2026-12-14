@@ -79,7 +79,53 @@ struct Ack {
 int build_poll_json(char* out, size_t outLen, const char* code, const char* secret,
                     const Telemetry& t, const char* fw, const Ack& ack);
 
-enum class CmdType : uint8_t { None = 0, Start, Stop, SetLimit, Unknown };
+// fw 1.1.76+: tani + yeni log satirlari ile istek govdesi. extra: build_diag_json/build_log_json ciktisi
+// (",\"diag\":{...}" ve/veya ",\"log\":{...}"), ack'ten once eklenir; nullptr/"" ise eski govdeyle birebir ayni.
+int build_poll_json(char* out, size_t outLen, const char* code, const char* secret,
+                    const Telemetry& t, const char* fw, const Ack& ack, const char* extra);
+
+// ---- Uzaktan bakim (fw 1.1.76+) ----
+// Calib/Reboot/Log yalnizca sunucu (2026-12+) gonderir; eski sunucu gondermez.
+enum class CmdType : uint8_t { None = 0, Start, Stop, SetLimit, Calib, Reboot, Log, Unknown };
+
+// Akim sensoru (CT) kalibrasyonu. Sira: icalA, icalB, icalC, ioffA, ioffB, ioffC.
+// Sinirlar current_sensor.cpp ile ayni. Aralik disi deger KIRPILMAZ: komut tumden reddedilir.
+constexpr int kCalibFields = 6;
+constexpr float kIcalMin = 1.0f, kIcalMax = 80.0f, kIoffMin = -10.0f, kIoffMax = 10.0f;
+const char* calib_key(int idx);           // "icalA" ...
+bool calib_in_range(int idx, float v);    // sonlu ve aralikta mi
+struct CalibCmd {
+  bool has[kCalibFields] = {false, false, false, false, false, false};
+  float v[kCalibFields] = {0, 0, 0, 0, 0, 0};
+  bool valid = false;  // en az bir alan, hepsi bilinen anahtar + sayi + aralikta
+};
+
+// Uzaktan yeniden baslatma guvenligi: sarj surerken (C/D) ya da kontaktor kapaliyken yapilmaz;
+// acilistan hemen sonra (kRebootMinUptimeMs) da yapilmaz (yanlislikla tekrar eden komut dongu yaratmasin).
+constexpr uint32_t kRebootMinUptimeMs = 180000;
+constexpr uint32_t kRebootDeferMaxMs = 600000;  // kabul sonrasi guvenli an en cok bu kadar beklenir, sonra iptal
+bool reboot_allowed(char state, bool contactsOpen, uint32_t uptimeMs);
+
+// Cihaz tanisi (her yoklamada).
+struct Diag {
+  const char* rst = nullptr;  // reset nedeni (yalnizca A-Z 0-9 _ gonderilir)
+  bool rssiValid = false;
+  int rssi = 0;               // dBm
+  uint32_t upSec = 0;
+  uint32_t bootId = 0;        // her acilista rastgele
+};
+// ",\"diag\":{\"rst\":..,\"rssi\":..,\"up\":..,\"boot\":\"xxxxxxxx\",\"caps\":[\"calib\",\"reboot\",\"log\"]}"
+// Donus: yazilan uzunluk, yer yetmezse -1 (out bos).
+int build_diag_json(char* out, size_t cap, const Diag& d);
+
+// JSON metin kacisi (tirnaksiz icerik): " \ ve kontrol karakterleri kacirilir, 0x80+ baytlar '?' olur.
+// Donus: yazilan bayt; sigmazsa -1 (yarim yazmaz). out'a '\0' koyar.
+int json_escape(char* out, size_t cap, const char* s, size_t n);
+
+// devlog_read ciktisi ("<seq> <metin>\n" satirlari) -> ",\"log\":{\"from\":F,\"lines\":[\"..\",..]}".
+// En cok maxLines satir, cap'i asmadan; ilk satir bile sigmazsa (cok uzun) kirpilarak eklenir.
+// *lastSeq: eklenen son satirin sirasi (hic yoksa degismez). Donus: uzunluk (satir yoksa 0).
+int build_log_json(char* out, size_t cap, const char* ring, size_t len, size_t maxLines, uint32_t* lastSeq);
 
 struct PollResponse {
   bool ok = false;
@@ -92,6 +138,8 @@ struct PollResponse {
   bool hasSession = false;
   bool activeSession = false;
   int64_t sessionId = 0;  // activeSession iken (yoksa 0)
+  CalibCmd calib;         // type == Calib
+  uint32_t logSince = 0;  // type == Log: bu siradan sonraki satirlar yeniden gonderilir
 };
 
 // Yanit JSON'unu ayristirir. Bicim bozuksa false.

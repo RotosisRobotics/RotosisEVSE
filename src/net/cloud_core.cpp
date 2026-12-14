@@ -82,6 +82,11 @@ static float finiteOr0(float v) {
 
 int build_poll_json(char* out, size_t outLen, const char* code, const char* secret,
                     const Telemetry& t, const char* fw, const Ack& ack) {
+  return build_poll_json(out, outLen, code, secret, t, fw, ack, nullptr);
+}
+
+int build_poll_json(char* out, size_t outLen, const char* code, const char* secret,
+                    const Telemetry& t, const char* fw, const Ack& ack, const char* extra) {
   if (out == nullptr || outLen == 0) return -1;
   out[0] = '\0';
   if (!is_safe_token(code) || !is_safe_token(secret)) return -1;
@@ -127,6 +132,11 @@ int build_poll_json(char* out, size_t outLen, const char* code, const char* secr
                t.schedTimeOk ? "true" : "false", nextCh);
   if (k < 0 || (size_t)(n + k) >= outLen) { out[0] = '\0'; return -1; }
   n += k;
+  if (extra != nullptr && extra[0] != '\0') {
+    k = snprintf(out + n, outLen - n, "%s", extra);
+    if (k < 0 || (size_t)(n + k) >= outLen) { out[0] = '\0'; return -1; }
+    n += k;
+  }
   int m;
   if (ack.has) {
     m = snprintf(out + n, outLen - n, ",\"ackId\":%lld,\"ackOk\":%s}", (long long)ack.id, ack.ok ? "true" : "false");
@@ -137,10 +147,141 @@ int build_poll_json(char* out, size_t outLen, const char* code, const char* secr
   return n + m;
 }
 
+// ---- Uzaktan bakim ----
+static const char* const kCalibKeys[kCalibFields] = {"icalA", "icalB", "icalC", "ioffA", "ioffB", "ioffC"};
+
+const char* calib_key(int idx) { return (idx >= 0 && idx < kCalibFields) ? kCalibKeys[idx] : ""; }
+
+bool calib_in_range(int idx, float v) {
+  if (idx < 0 || idx >= kCalibFields || isnan(v) || isinf(v)) return false;
+  return idx < 3 ? (v >= kIcalMin && v <= kIcalMax) : (v >= kIoffMin && v <= kIoffMax);
+}
+
+bool reboot_allowed(char state, bool contactsOpen, uint32_t uptimeMs) {
+  if (state == 'C' || state == 'D') return false;  // arac sarj istiyor/cekiyor
+  if (!contactsOpen) return false;                 // kontaktor kapali: once sarj durmali
+  return uptimeMs >= kRebootMinUptimeMs;
+}
+
+static void parse_calib(JsonVariantConst pl, CalibCmd& c) {
+  c = CalibCmd();
+  if (!pl.is<JsonObjectConst>()) return;
+  int n = 0;
+  for (JsonPairConst kv : pl.as<JsonObjectConst>()) {
+    int idx = -1;
+    for (int i = 0; i < kCalibFields; ++i)
+      if (strcmp(kv.key().c_str(), kCalibKeys[i]) == 0) idx = i;
+    JsonVariantConst v = kv.value();
+    if (idx < 0 || c.has[idx] || !(v.is<float>() || v.is<long>() || v.is<int>())) return;  // bilinmeyen/yinelenen/sayi degil
+    float f = v.as<float>();
+    if (!calib_in_range(idx, f)) return;
+    c.has[idx] = true;
+    c.v[idx] = f;
+    ++n;
+  }
+  c.valid = n > 0;
+}
+
+int build_diag_json(char* out, size_t cap, const Diag& d) {
+  if (out == nullptr || cap == 0) return -1;
+  out[0] = '\0';
+  char rst[17] = "UNKNOWN";
+  if (d.rst != nullptr && d.rst[0] != '\0') {
+    size_t i = 0;
+    bool ok = true;
+    for (; d.rst[i] != '\0' && i < sizeof(rst) - 1; ++i) {
+      char c = d.rst[i];
+      if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_')) { ok = false; break; }
+      rst[i] = c;
+    }
+    if (ok && d.rst[i] == '\0') rst[i] = '\0';
+    else snprintf(rst, sizeof(rst), "UNKNOWN");
+  }
+  char rssi[8] = "null";
+  if (d.rssiValid && d.rssi >= -127 && d.rssi <= 0) snprintf(rssi, sizeof(rssi), "%d", d.rssi);
+  int n = snprintf(out, cap,
+                   ",\"diag\":{\"rst\":\"%s\",\"rssi\":%s,\"up\":%lu,\"boot\":\"%08lx\",\"caps\":[\"calib\",\"reboot\",\"log\"]}",
+                   rst, rssi, (unsigned long)d.upSec, (unsigned long)d.bootId);
+  if (n < 0 || (size_t)n >= cap) { out[0] = '\0'; return -1; }
+  return n;
+}
+
+int json_escape(char* out, size_t cap, const char* s, size_t n) {
+  if (out == nullptr || cap == 0) return -1;
+  size_t w = 0;
+  for (size_t i = 0; i < n; ++i) {
+    unsigned char c = (unsigned char)s[i];
+    char tmp[8];
+    size_t tl;
+    if (c == '"' || c == '\\') { tmp[0] = '\\'; tmp[1] = (char)c; tl = 2; }
+    else if (c < 0x20 || c == 0x7f) { snprintf(tmp, sizeof(tmp), "\\u%04x", c); tl = 6; }
+    else if (c >= 0x80) { tmp[0] = '?'; tl = 1; }
+    else { tmp[0] = (char)c; tl = 1; }
+    if (w + tl >= cap) { out[0] = '\0'; return -1; }
+    memcpy(out + w, tmp, tl);
+    w += tl;
+  }
+  out[w] = '\0';
+  return (int)w;
+}
+
+int build_log_json(char* out, size_t cap, const char* ring, size_t len, size_t maxLines, uint32_t* lastSeq) {
+  if (out == nullptr || cap == 0) return 0;
+  out[0] = '\0';
+  if (ring == nullptr || len == 0 || maxLines == 0) return 0;
+  const size_t kTail = 3;  // "]}" + '\0'
+  size_t w = 0;
+  size_t lines = 0;
+  uint32_t last = 0;
+  size_t pos = 0;
+  while (pos < len && lines < maxLines) {
+    // Satir: "<seq> <metin>\n"
+    size_t e = pos;
+    while (e < len && ring[e] != '\n') ++e;
+    size_t sp = pos;
+    uint32_t seq = 0;
+    bool digits = false;
+    while (sp < e && ring[sp] >= '0' && ring[sp] <= '9') { seq = seq * 10u + (uint32_t)(ring[sp] - '0'); ++sp; digits = true; }
+    if (!digits || seq == 0 || sp >= e || ring[sp] != ' ') break;  // bicim bozuk: dur
+    const char* txt = ring + sp + 1;
+    size_t tlen = e - (sp + 1);
+    if (lines > 0 && seq != last + 1) break;  // ardisik olmayan satir: sonraki yoklamaya kalsin
+    char head[48];
+    int hl = (lines == 0) ? snprintf(head, sizeof(head), ",\"log\":{\"from\":%lu,\"lines\":[\"", (unsigned long)seq)
+                          : snprintf(head, sizeof(head), ",\"");
+    if (hl < 0 || w + (size_t)hl + 1 + kTail >= cap) break;
+    // Metni kacirarak yaz; ilk satir sigmazsa kirp (en az bir satir ilerlesin), sonrakiler sonraki yoklamaya.
+    size_t room = cap - w - (size_t)hl - 1 - kTail;
+    int el = json_escape(out + w + hl, room, txt, tlen);
+    if (el < 0) {
+      if (lines > 0) break;
+      size_t cut = tlen;
+      while (cut > 0 && el < 0) { cut = cut > 16 ? cut - 16 : 0; el = json_escape(out + w + hl, room, txt, cut); }
+      if (el < 0) break;
+    }
+    memcpy(out + w, head, (size_t)hl);  // escape out + w + hl'ye yazdi; basligi onune koy
+    w += (size_t)hl + (size_t)el;
+    out[w++] = '"';
+    out[w] = '\0';
+    last = seq;
+    ++lines;
+    pos = e + 1;
+  }
+  if (lines == 0) { out[0] = '\0'; return 0; }
+  out[w++] = ']';
+  out[w++] = '}';
+  out[w] = '\0';
+  if (lastSeq != nullptr) *lastSeq = last;
+  return (int)w;
+}
+
 bool parse_poll_response(const char* body, size_t len, PollResponse& out) {
   out = PollResponse();
   if (body == nullptr || len == 0 || len > 1024) return false;
-  StaticJsonDocument<512> doc;
+  // calib payload'i (6 alan) ile 512 bayt yetmeyebilir. Yalnizca bulut gorevi cagirir (tek gorev):
+  // yigin yerine statik tampon.
+  static StaticJsonDocument<1536> doc;
+  doc.clear();
   if (deserializeJson(doc, body, len) != DeserializationError::Ok) return false;
   if (!doc.is<JsonObject>()) return false;
   JsonVariantConst okV = doc["ok"];
@@ -168,7 +309,15 @@ bool parse_poll_response(const char* body, size_t len, PollResponse& out) {
   if (strcmp(type, "start") == 0) out.type = CmdType::Start;
   else if (strcmp(type, "stop") == 0) out.type = CmdType::Stop;
   else if (strcmp(type, "set_limit") == 0) out.type = CmdType::SetLimit;
-  else out.type = CmdType::Unknown;
+  else if (strcmp(type, "calib") == 0) {
+    out.type = CmdType::Calib;
+    parse_calib(cmd["payload"], out.calib);  // gecersizse calib.valid=false -> uygulanmaz, ack ok=false
+  } else if (strcmp(type, "reboot") == 0) out.type = CmdType::Reboot;
+  else if (strcmp(type, "log") == 0) {
+    out.type = CmdType::Log;
+    JsonVariantConst sv = cmd["payload"]["since"];
+    out.logSince = (sv.is<int64_t>() && sv.as<int64_t>() > 0 && sv.as<int64_t>() <= (int64_t)0xFFFFFFFFLL) ? (uint32_t)sv.as<int64_t>() : 0;
+  } else out.type = CmdType::Unknown;
   return true;
 }
 
@@ -184,6 +333,9 @@ const char* cmd_type_name(CmdType t) {
     case CmdType::Start: return "start";
     case CmdType::Stop: return "stop";
     case CmdType::SetLimit: return "set_limit";
+    case CmdType::Calib: return "calib";
+    case CmdType::Reboot: return "reboot";
+    case CmdType::Log: return "log";
     case CmdType::Unknown: return "unknown";
     default: return "none";
   }

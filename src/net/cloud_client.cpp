@@ -5,12 +5,15 @@
 #include <Preferences.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
+#include <esp_system.h>
 #include <string.h>
 #include <time.h>
 
 #include "OTA_Manager.h"
 #include "cloud_certs.h"
 #include "cloud_core.h"
+#include "hw/config.h"
+#include "io/current_sensor.h"
 #include "io/relay.h"
 #include "io/relay_core.h"
 #include "schedule.h"
@@ -52,6 +55,18 @@ bool s_cmdDone = false;
 int64_t s_cmdId = 0;
 CmdType s_cmdType = CmdType::None;
 bool s_cmdOk = false;
+CalibCmd s_cmdCalib;             // type == Calib
+uint32_t s_cmdLogSince = 0;      // type == Log
+
+// Uzaktan bakim (fw 1.1.76+). s_mux ile korunur.
+// Yeniden baslatma: 0 yok, 1 kabul edildi (ack bekleniyor), 2 baslat (ana dongu guvenli anda yapar).
+uint8_t s_rebootState = 0;
+uint32_t s_rebootArmedAtMs = 0;
+bool s_logResendPending = false;
+uint32_t s_logResendFrom = 0;
+// Tani (cloud_init'te bir kez)
+const char* s_rstName = "UNKNOWN";
+uint32_t s_bootId = 0;
 
 // Gorev -> ana dongu: sunucu seans bildirimi (her gecerli yoklamada bir kez tuketilir)
 bool s_verdictPending = false;
@@ -138,8 +153,54 @@ void serviceSoftStop(char st, uint32_t nowMs) {
 }
 
 // Komutu mevcut sarj kontrol yoluna cevirir (g_chargeMode + guvenli mod kapisi). Donus = ackOk.
-bool applyCommand(CmdType type, char st, bool require, uint32_t nowMs) {
+// Ana dongu baglaminda calisir (role/PWM/sensor erisimi guvenli).
+bool applyCommand(CmdType type, const CalibCmd& calib, uint32_t logSince, char st, bool require, uint32_t nowMs) {
   switch (type) {
+    case CmdType::Calib: {
+#if CURRENT_SENSORS_ENABLED
+      if (!calib.valid) {
+        LogOut.println("[CLOUD] Uzaktan kalibrasyon REDDEDILDI: gecersiz/aralik disi deger");
+        return false;
+      }
+      float c[kCalibFields];
+      current_sensor_get_calibration(&c[0], &c[1], &c[2], &c[3], &c[4], &c[5]);
+      float old[kCalibFields];
+      memcpy(old, c, sizeof(c));
+      for (int i = 0; i < kCalibFields; ++i)
+        if (calib.has[i]) c[i] = calib.v[i];
+      current_sensor_set_calibration(c[0], c[1], c[2], c[3], c[4], c[5]);  // NVS'ye de yazar
+      LogOut.printf("[CLOUD] Uzaktan kalibrasyon uygulandi: ical %.3f/%.3f/%.3f (onceki %.3f/%.3f/%.3f), "
+                    "ofset %.3f/%.3f/%.3f (onceki %.3f/%.3f/%.3f)\n",
+                    c[0], c[1], c[2], old[0], old[1], old[2], c[3], c[4], c[5], old[3], old[4], old[5]);
+      return true;
+#else
+      (void)calib;
+      LogOut.println("[CLOUD] Uzaktan kalibrasyon REDDEDILDI: bu kartta akim sensoru yok");
+      return false;
+#endif
+    }
+    case CmdType::Reboot: {
+      bool open = relay_contacts_open();
+      if (!reboot_allowed(st, open, nowMs)) {
+        LogOut.printf("[CLOUD] Uzaktan yeniden baslatma REDDEDILDI (durum=%c, kontaktor=%s, acik kalma=%lu sn)\n", st,
+                      open ? "acik" : "KAPALI", (unsigned long)(nowMs / 1000UL));
+        return false;
+      }
+      portENTER_CRITICAL(&s_mux);
+      s_rebootState = 1;
+      s_rebootArmedAtMs = nowMs;
+      portEXIT_CRITICAL(&s_mux);
+      LogOut.println("[CLOUD] Uzaktan yeniden baslatma kabul edildi; onay sunucuya gidince baslatilacak");
+      return true;
+    }
+    case CmdType::Log: {
+      portENTER_CRITICAL(&s_mux);
+      s_logResendPending = true;
+      s_logResendFrom = logSince;
+      portEXIT_CRITICAL(&s_mux);
+      LogOut.printf("[CLOUD] Log istegi: %lu sirasindan sonrasi yeniden gonderilecek\n", (unsigned long)logSince);
+      return true;
+    }
     case CmdType::Start: {
       // Zamanlayici yasakli araliktaysa da kabul edilir: izin saklanir, aralik bitince baslar.
       bool ok = s_gate.on_start(st, require);
@@ -171,16 +232,22 @@ void rmKey(Preferences& p, const char* key) {
   if (p.isKey(key)) p.remove(key);
 }
 
-void persistLast(int64_t id, bool ok) {
+// Donus: NVS'ye yazildi ve geri okununca ayni (yeniden baslatma bunu sart kosar: ayni komut tekrar uygulanmasin).
+bool persistLast(int64_t id, bool ok) {
   Preferences p;
-  if (!p.begin(kPrefsNs, false)) return;
+  if (!p.begin(kPrefsNs, false)) return false;
   p.putLong64("lastId", id);
   p.putBool("lastOk", ok);
   p.putBool("hasLast", true);
+  bool good = p.getLong64("lastId", 0) == id && p.getBool("hasLast", false) && p.getBool("lastOk", !ok) == ok;
   p.end();
+  return good;
 }
 
 CommandTracker s_tracker;  // yalnizca bulut gorevi
+int64_t s_rebootAckId = 0;          // yalnizca bulut gorevi: ack'i beklenen reboot komutu
+uint32_t s_rebootAckWaitMs = 0;
+constexpr uint32_t kRebootAckWaitMaxMs = 60000;  // ack teslim edilemezse (baglanti yok) en cok bu kadar beklenir
 
 // Ana dongunun uyguladigi komutun sonucunu al (gorev baglami).
 void collectAppliedResult() {
@@ -203,8 +270,48 @@ void collectAppliedResult() {
   portEXIT_CRITICAL(&s_mux);
   if (!done) return;
   s_tracker.on_applied(id, ok);
-  persistLast(id, ok);
-  LogOut.printf("[CLOUD] Komut id=%lld tip=%s uygulandi, ok=%d\n", (long long)id, cmd_type_name(type), ok ? 1 : 0);
+  bool persisted = persistLast(id, ok);
+  LogOut.printf("[CLOUD] Komut id=%lld tip=%s uygulandi, ok=%d%s\n", (long long)id, cmd_type_name(type), ok ? 1 : 0,
+                persisted ? "" : " (NVS kaydi DOGRULANAMADI)");
+  if (type == CmdType::Reboot && ok) {
+    if (persisted) {
+      s_rebootAckId = id;
+      s_rebootAckWaitMs = millis();
+    } else {
+      // Kayit yoksa yeniden baslama sonrasi ayni komut tekrar uygulanabilir: dongu riski, baslatma.
+      portENTER_CRITICAL(&s_mux);
+      s_rebootState = 0;
+      portEXIT_CRITICAL(&s_mux);
+      LogOut.println("[CLOUD] Uzaktan yeniden baslatma IPTAL: komut kimligi NVS'ye yazilamadi");
+    }
+  }
+}
+
+// Reboot ack'i sunucuya ulasti (ya da teslim edilemeden bekleme doldu): ana donguye "baslat" de.
+void rebootAckProgress(bool deliveredNow, int64_t deliveredId) {
+  if (s_rebootAckId == 0) return;
+  bool timeout = (uint32_t)(millis() - s_rebootAckWaitMs) >= kRebootAckWaitMaxMs;
+  if (!(deliveredNow && deliveredId == s_rebootAckId) && !timeout) return;
+  s_rebootAckId = 0;
+  portENTER_CRITICAL(&s_mux);
+  if (s_rebootState == 1) s_rebootState = 2;
+  portEXIT_CRITICAL(&s_mux);
+}
+
+const char* resetReasonName(esp_reset_reason_t r) {
+  switch (r) {
+    case ESP_RST_POWERON: return "POWERON";
+    case ESP_RST_EXT: return "EXT";
+    case ESP_RST_SW: return "SW";
+    case ESP_RST_PANIC: return "PANIC";
+    case ESP_RST_INT_WDT: return "INT_WDT";
+    case ESP_RST_TASK_WDT: return "TASK_WDT";
+    case ESP_RST_WDT: return "WDT";
+    case ESP_RST_DEEPSLEEP: return "DEEPSLEEP";
+    case ESP_RST_BROWNOUT: return "BROWNOUT";
+    case ESP_RST_SDIO: return "SDIO";
+    default: return "UNKNOWN";
+  }
 }
 
 void handleCommand(const PollResponse& r) {
@@ -215,6 +322,8 @@ void handleCommand(const PollResponse& r) {
     s_cmdDone = false;
     s_cmdId = r.cmdId;
     s_cmdType = r.type;
+    s_cmdCalib = r.calib;
+    s_cmdLogSince = r.logSince;
     portEXIT_CRITICAL(&s_mux);
     LogOut.printf("[CLOUD] Komut alindi id=%lld tip=%s\n", (long long)r.cmdId, cmd_type_name(r.type));
   } else if (d == CommandTracker::Decision::ReAck) {
@@ -233,7 +342,12 @@ void cloudTask(void*) {
 
   static Config cfg;          // gorev kopyasi (anahtar dahil); her tur yenilenir
   static char url[kUrlMax + 24];
-  static char body[512];
+  // Govde: temel alanlar (~450) + tani (~130) + log parcasi (<= kLogFragMax). Sunucu siniri 32 KB.
+  constexpr size_t kLogFragMax = 1200;
+  static char body[2048];
+  static char extra[192 + kLogFragMax];
+  static char logRaw[kLogFragMax + 256];
+  uint32_t logSent = 0;  // sunucuya teslim edilmis son log satiri (her acilista 0: tampon bastan gider)
   uint32_t usedGen = 0xFFFFFFFFu;
   int lastLoggedHttp = 0;
 
@@ -284,6 +398,7 @@ void cloudTask(void*) {
     bool staOk = (WiFi.status() == WL_CONNECTED && WiFi.localIP()[0] != 0);
     if (!staOk) {
       setPhase("wifi_yok");
+      rebootAckProgress(false, 0);  // kabul edilmis reboot: ack teslim edilemese de bekleme dolunca baslar
       if (client.connected()) client.stop();
       vTaskDelay(pdMS_TO_TICKS(1000));
       continue;
@@ -312,7 +427,41 @@ void cloudTask(void*) {
 
     snprintf(url, sizeof(url), "%s/api/device/poll", effUrl(cfg));
     Ack ack = s_tracker.pending_ack();
-    int len = build_poll_json(body, sizeof(body), cfg.code, cfg.secret, t, OTA_Manager::currentVersion(), ack);
+
+    // Tani + yeni log satirlari (fw 1.1.76+; eski sunucu yok sayar)
+    {
+      bool resend = false;
+      uint32_t from = 0;
+      portENTER_CRITICAL(&s_mux);
+      if (s_logResendPending) {
+        resend = true;
+        from = s_logResendFrom;
+        s_logResendPending = false;
+      }
+      portEXIT_CRITICAL(&s_mux);
+      if (resend) logSent = from;
+    }
+    Diag dg;
+    dg.rst = s_rstName;
+    dg.rssi = WiFi.RSSI();
+    dg.rssiValid = true;
+    dg.upSec = millis() / 1000UL;
+    dg.bootId = s_bootId;
+    int el = build_diag_json(extra, sizeof(extra), dg);
+    if (el < 0) { el = 0; extra[0] = '\0'; }
+    uint32_t logLast = logSent;
+    {
+      uint32_t rl = 0, fs = 0, ns = 0;
+      size_t rn = devlog_read(logSent, logRaw, sizeof(logRaw), &rl, &fs, &ns);
+      if (rn > 0) build_log_json(extra + el, sizeof(extra) - (size_t)el, logRaw, rn, 40, &logLast);
+    }
+    int len = build_poll_json(body, sizeof(body), cfg.code, cfg.secret, t, OTA_Manager::currentVersion(), ack, extra);
+    if (len <= 0) {
+      // Guvenlik payi: log parcasi sigmadiysa yalniz tani ile dene (yoklama hicbir zaman log yuzunden durmasin)
+      extra[el] = '\0';
+      logLast = logSent;
+      len = build_poll_json(body, sizeof(body), cfg.code, cfg.secret, t, OTA_Manager::currentVersion(), ack, extra);
+    }
     memset(cfg.secret, 0, sizeof(cfg.secret));
     if (len <= 0) {
       setPhase("hata");
@@ -348,9 +497,11 @@ void cloudTask(void*) {
     uint32_t nowMs = millis();
     if (parsedOk) {
       if (ack.has) s_tracker.on_ack_delivered(ack.id);
+      logSent = logLast;  // bu yoklamadaki log satirlari teslim edildi
       // Yalnizca bu yanitta gelen (sunucuda hala gecerli) komut uygulanir.
       if (resp.hasCmd) handleCommand(resp);
     }
+    rebootAckProgress(parsedOk && ack.has, ack.id);
     // Sunucu seans bildirimi: yalnizca gecerli yanitta ve komut yarisi yokken (aksi Unknown = izne dokunma).
     SessionVerdict verdict = session_verdict(parsedOk, resp, s_tracker.in_flight());
     portENTER_CRITICAL(&s_mux);
@@ -410,6 +561,9 @@ void cloud_init() {
   if (c.secret[0] && !valid_secret(c.secret)) memset(c.secret, 0, sizeof(c.secret));
   s_tracker.restore(hasLast, lastId, lastOk);
   s_requireStart = req;
+  s_rstName = resetReasonName(esp_reset_reason());
+  s_bootId = esp_random();
+  if (s_bootId == 0) s_bootId = 1;
 
   portENTER_CRITICAL(&s_mux);
   s_cfg = c;
@@ -582,18 +736,55 @@ bool cloud_loop(const String& stableState, float ia, float ib, float ic,
   // 1) Bekleyen bulut komutu
   bool havePending = false;
   CmdType type = CmdType::None;
+  CalibCmd calib;
+  uint32_t logSince = 0;
   portENTER_CRITICAL(&s_mux);
   if (s_cmdPending && !s_cmdDone) {
     havePending = true;
     type = s_cmdType;
+    calib = s_cmdCalib;
+    logSince = s_cmdLogSince;
   }
   portEXIT_CRITICAL(&s_mux);
   if (havePending) {
-    bool ok = applyCommand(type, st, require, nowMs);
+    bool ok = applyCommand(type, calib, logSince, st, require, nowMs);
     portENTER_CRITICAL(&s_mux);
     s_cmdOk = ok;
     s_cmdDone = true;
     portEXIT_CRITICAL(&s_mux);
+  }
+
+  // 1b) Uzaktan yeniden baslatma (fw 1.1.76+): kabul edildi, onay (ack) sunucuya gitti (ya da 60 sn doldu).
+  //     Yalnizca guvenli anda (C/D degil, kontaktor acik) yapilir; degilse ertelenir, 10 dk'da guvenli an
+  //     olmazsa iptal edilir. Komut kimligi NVS'de: yeniden basladiktan sonra ayni komut tekrar uygulanmaz.
+  {
+    static bool s_deferLogged = false;
+    uint8_t rb;
+    uint32_t armedAt;
+    portENTER_CRITICAL(&s_mux);
+    rb = s_rebootState;
+    armedAt = s_rebootArmedAtMs;
+    portEXIT_CRITICAL(&s_mux);
+    if (rb != 0) {
+      bool open = relay_contacts_open();
+      bool safe = reboot_allowed(st, open, kRebootMinUptimeMs);  // acik kalma suresi kabulde denetlendi
+      uint32_t waited = (uint32_t)(nowMs - armedAt);
+      if (rb == 2 && safe) {
+        LogOut.printf("[CLOUD] Uzaktan yeniden baslatma simdi (durum=%c)\n", st);
+        delay(200);  // seri/log tamponu bosalsin
+        ESP.restart();
+      } else if (waited >= kRebootDeferMaxMs) {
+        portENTER_CRITICAL(&s_mux);
+        s_rebootState = 0;
+        portEXIT_CRITICAL(&s_mux);
+        s_deferLogged = false;
+        LogOut.printf("[CLOUD] Uzaktan yeniden baslatma IPTAL: 10 dk icinde guvenli an olmadi (durum=%c)\n", st);
+      } else if (rb == 2 && !s_deferLogged) {
+        s_deferLogged = true;
+        LogOut.printf("[CLOUD] Uzaktan yeniden baslatma ERTELENDI: sarj/kontaktor (durum=%c, kontaktor=%s)\n", st,
+                      open ? "acik" : "KAPALI");
+      }
+    }
   }
 
   // 2) Bulut STOP kilidi: arac ayrilinca AUTO'ya don; baska bir yoldan mod degistiyse kilit biter.
