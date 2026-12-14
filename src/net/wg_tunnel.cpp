@@ -15,7 +15,10 @@
 extern "C" {
 #include "wireguardif.h"
 #include "wireguard-platform.h"
+#include "wireguard.h"
+#include "crypto.h"
 }
+#include <esp_system.h>
 
 #include "../log/dev_log.h"
 #include "auth.h"
@@ -31,8 +34,28 @@ constexpr uint32_t kTickMs = 1000;
 constexpr uint32_t kUpPollMs = 5000;
 
 portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
-Config s_cfg;          // s_mux; ozel anahtar dahil (yalniz bu dosyada)
+Config s_cfg;          // s_mux; ELLE girilen ayar (1.1.78), ozel anahtar dahil (yalniz bu dosyada)
 uint32_t s_gen = 0;    // ayar degisince artar
+
+// fw 1.1.79: otomatik tunel. Cihaz anahtari ("apriv") cihazda uretilir/NVS'ten cikmaz; sunucu adres +
+// sunucu anahtari + uc noktayi yoklama yanitiyla verir ("s*" anahtarlari). Sunucu ayari varsa o kullanilir,
+// yoksa elle ayar (varsa). 4571A4 gibi elle kurulmus cihazda elle girilen ozel anahtar otomatik anahtar olarak
+// devralinir (Oracle'daki peer ayni kalir).
+struct SrvCfg {
+  bool valid = false;
+  char addr[16] = "";
+  char pub[45] = "";
+  char ep[64] = "";
+  uint16_t port = 0;
+  char allow[19] = "";
+  uint16_t ka = 0;
+  char h[17] = "";
+};
+SrvCfg s_srv;                     // s_mux
+char s_autoPriv[kKeyB64Len + 1] = "";  // s_mux; asla disari verilmez
+char s_autoPub[kKeyB64Len + 1] = "";   // s_mux; acik anahtar (sunucuya bildirilir)
+bool s_autoOff = false;           // s_mux; panelden "otomatik tunel kapali"
+const char* s_mode = "yok";       // s_mux; "otomatik" | "elle" | "yok"
 
 // Durum (s_mux)
 const char* s_phase = "kapali";
@@ -218,7 +241,22 @@ void wgTask(void*) {
   for (;;) {
     uint32_t gen;
     portENTER_CRITICAL(&s_mux);
-    cfg = s_cfg;
+    if (s_srv.valid && !s_autoOff && s_autoPriv[0]) {
+      // Otomatik: sunucunun verdigi ayar + cihazin kendi anahtari
+      cfg = Config();
+      cfg.on = true;
+      memcpy(cfg.privKey, s_autoPriv, sizeof(cfg.privKey));
+      memcpy(cfg.peerPub, s_srv.pub, sizeof(cfg.peerPub));
+      memcpy(cfg.address, s_srv.addr, sizeof(cfg.address));
+      memcpy(cfg.endpoint, s_srv.ep, sizeof(cfg.endpoint));
+      cfg.port = s_srv.port;
+      memcpy(cfg.allowed, s_srv.allow, sizeof(cfg.allowed));
+      cfg.keepalive = s_srv.ka;
+      s_mode = "otomatik";
+    } else {
+      cfg = s_cfg;
+      s_mode = s_cfg.on ? "elle" : (s_autoOff ? "kapali" : "yok");
+    }
     gen = s_gen;
     portEXIT_CRITICAL(&s_mux);
 
@@ -236,12 +274,12 @@ void wgTask(void*) {
     failures = s_failures;
     portEXIT_CRITICAL(&s_mux);
     bool inBackoff = failures > 0 && (int32_t)(now - nextTryMs) < 0;
-    StartBlock b = start_block(cfg, valid, auth_must_change_password(), wifiUp, timeOk, staIp, staMask, inBackoff);
+    StartBlock b = start_block(cfg, valid, wifiUp, timeOk, staIp, staMask, inBackoff);
 
     if (running) {
       // Ayar degisti ya da artik izin yok: kapat. (Wi-Fi gidip gelirse tunel kurulu kalir, kendisi toparlanir.)
       bool mustStop = gen != runningGen || b == StartBlock::Off || b == StartBlock::ConfigInvalid ||
-                      b == StartBlock::DefaultPassword || b == StartBlock::SubnetClash;
+                      b == StartBlock::SubnetClash;
       if (mustStop) {
         stopTunnel(done);
         portENTER_CRITICAL(&s_mux);
@@ -329,19 +367,134 @@ void loadCfg(Config& c) {
   p.end();
 }
 
+void loadSrv(SrvCfg& s, bool& autoOff) {
+  Preferences p;
+  if (!p.begin(kNs, true)) return;
+  autoOff = p.getBool("aoff", false);
+  p.getString("sa", s.addr, sizeof(s.addr));
+  p.getString("sp", s.pub, sizeof(s.pub));
+  p.getString("se", s.ep, sizeof(s.ep));
+  s.port = p.getUShort("so", 0);
+  p.getString("sl", s.allow, sizeof(s.allow));
+  s.ka = p.getUShort("sk", 0);
+  p.getString("sh", s.h, sizeof(s.h));
+  p.end();
+  s.valid = valid_hash(s.h) && validate_peer(s.addr, s.pub, s.ep, s.port, s.allow, s.ka, nullptr);
+}
+
+// Ozel anahtardan acik anahtar (x25519). Basarisizsa false.
+bool derivePub(const char* privB64, char pubB64[kKeyB64Len + 1]) {
+  uint8_t priv[32], pub[32];
+  size_t n = sizeof(priv);
+  if (!wireguard_base64_decode(privB64, priv, &n) || n != 32) return false;
+  x25519_base(pub, priv, 1);
+  crypto_zero(priv, sizeof(priv));
+  size_t on = kKeyB64Len + 1;
+  bool ok = wireguard_base64_encode(pub, sizeof(pub), pubB64, &on) && valid_key_b64(pubB64);
+  return ok;
+}
+
+// Cihaz anahtari: NVS "apriv"; yoksa elle girilmis ozel anahtar devralinir (4571A4: Oracle peer'i ayni kalir),
+// o da yoksa cihazda uretilir. Ozel anahtar hicbir zaman loglanmaz/disari verilmez.
+void ensureAutoKey(const Config& manual) {
+  char priv[kKeyB64Len + 1] = "";
+  Preferences p;
+  if (!p.begin(kNs, false)) return;
+  p.getString("apriv", priv, sizeof(priv));
+  const char* origin = "kayitli";
+  if (!valid_key_b64(priv)) {
+    if (valid_key_b64(manual.privKey)) {
+      memcpy(priv, manual.privKey, sizeof(priv));
+      origin = "elle girilen anahtardan devralindi";
+    } else {
+      uint8_t k[32];
+      esp_fill_random(k, sizeof(k));
+      k[0] &= 248;  // x25519 kenetleme (WireGuard ozel anahtari)
+      k[31] &= 127;
+      k[31] |= 64;
+      size_t on = sizeof(priv);
+      bool ok = wireguard_base64_encode(k, sizeof(k), priv, &on);
+      crypto_zero(k, sizeof(k));
+      if (!ok || !valid_key_b64(priv)) { memset(priv, 0, sizeof(priv)); p.end(); LogOut.println("[WG] Anahtar uretilemedi"); return; }
+      origin = "cihazda uretildi";
+    }
+    if (p.putString("apriv", priv) == 0) { memset(priv, 0, sizeof(priv)); p.end(); LogOut.println("[WG] Anahtar NVS'ye yazilamadi"); return; }
+  }
+  p.end();
+  char pub[kKeyB64Len + 1] = "";
+  bool ok = derivePub(priv, pub);
+  portENTER_CRITICAL(&s_mux);
+  if (ok) {
+    memcpy(s_autoPriv, priv, sizeof(s_autoPriv));
+    memcpy(s_autoPub, pub, sizeof(s_autoPub));
+  }
+  portEXIT_CRITICAL(&s_mux);
+  memset(priv, 0, sizeof(priv));
+  LogOut.printf("[WG] Cihaz tunel anahtari: %s%s\n", origin, ok ? "" : " (ACIK ANAHTAR TURETILEMEDI)");
+}
+
 }  // namespace
 
 void wg_init() {
   Config c;
   loadCfg(c);
+  SrvCfg sv;
+  bool aoff = false;
+  loadSrv(sv, aoff);
+  ensureAutoKey(c);
   portENTER_CRITICAL(&s_mux);
   s_cfg = c;
+  s_srv = sv;
+  s_autoOff = aoff;
   s_gen++;
   portEXIT_CRITICAL(&s_mux);
   memset(c.privKey, 0, sizeof(c.privKey));
   BaseType_t ok = xTaskCreatePinnedToCore(wgTask, "wg", 6144, nullptr, 1, nullptr, 0);
-  LogOut.printf("[WG] WireGuard gorevi %s; tunel %s\n", ok == pdPASS ? "basladi" : "BASLATILAMADI",
-                c.on ? "acik (sartlar saglaninca kurulur)" : "kapali");
+  LogOut.printf("[WG] WireGuard gorevi %s; ayar: %s\n", ok == pdPASS ? "basladi" : "BASLATILAMADI",
+                (sv.valid && !aoff) ? "otomatik (sunucudan)" : (c.on ? "elle" : (aoff ? "otomatik kapali" : "sunucudan bekleniyor")));
+}
+
+void wg_report(char* pub, size_t pubLen, char* h, size_t hLen, bool* up) {
+  portENTER_CRITICAL(&s_mux);
+  if (pub && pubLen) snprintf(pub, pubLen, "%s", s_autoPub);
+  if (h && hLen) snprintf(h, hLen, "%s", s_srv.valid ? s_srv.h : "");
+  if (up) *up = s_peerUp;
+  portEXIT_CRITICAL(&s_mux);
+}
+
+bool wg_apply_server_config(const char* addr, const char* peerPub, const char* ep, uint16_t port,
+                            const char* allow, uint16_t ka, const char* h) {
+  if (!valid_hash(h) || !validate_peer(addr, peerPub, ep, port, allow, ka, nullptr)) return false;
+  bool same;
+  portENTER_CRITICAL(&s_mux);
+  same = s_srv.valid && strcmp(s_srv.h, h) == 0 && strcmp(s_srv.addr, addr) == 0 && strcmp(s_srv.pub, peerPub) == 0 &&
+         strcmp(s_srv.ep, ep) == 0 && s_srv.port == port && strcmp(s_srv.allow, allow) == 0 && s_srv.ka == ka;
+  portEXIT_CRITICAL(&s_mux);
+  if (same) return true;
+  SrvCfg s;
+  snprintf(s.addr, sizeof(s.addr), "%s", addr);
+  snprintf(s.pub, sizeof(s.pub), "%s", peerPub);
+  snprintf(s.ep, sizeof(s.ep), "%s", ep);
+  s.port = port;
+  snprintf(s.allow, sizeof(s.allow), "%s", allow);
+  s.ka = ka;
+  snprintf(s.h, sizeof(s.h), "%s", h);
+  s.valid = true;
+  Preferences p;
+  if (!p.begin(kNs, false)) return false;
+  bool w = p.putString("sa", s.addr) > 0 && p.putString("sp", s.pub) > 0 && p.putString("se", s.ep) > 0 &&
+           p.putUShort("so", s.port) > 0 && p.putString("sl", s.allow) > 0 && p.putUShort("sk", s.ka) > 0 &&
+           p.putString("sh", s.h) > 0;
+  p.end();
+  if (!w) { LogOut.println("[WG] Sunucu tunel ayari NVS'ye yazilamadi"); return false; }
+  portENTER_CRITICAL(&s_mux);
+  s_srv = s;
+  s_gen++;
+  s_failures = 0;
+  portEXIT_CRITICAL(&s_mux);
+  LogOut.printf("[WG] Sunucudan tunel ayari alindi: adres %s, AllowedIPs %s, uc nokta port %u (ozet %s)\n", s.addr,
+                s.allow, (unsigned)s.port, s.h);
+  return true;
 }
 
 static bool copyField(char* dst, size_t cap, const char* src) {
@@ -382,11 +535,13 @@ bool wg_apply_config(const WgCfgChange& ch, const char** err) {
   if (ok && ch.on >= 0) next.on = ch.on != 0;
   // Acik kaydediliyorsa tum ayar gecerli olmali; kapaliyken eksik ayar saklanabilir.
   if (ok && next.on && !validate(next, err)) ok = false;
-  if (ok && next.on && auth_must_change_password()) {
-    *err = "Once panel parolasini degistirin (varsayilan parolayla tunel acilmaz)";
-    ok = false;
-  }
+  // 1.1.79: varsayilan panel parolasi sarti kaldirildi (Mustafa Bey karari).
   if (!ok) { memset(next.privKey, 0, sizeof(next.privKey)); return false; }
+  bool nextAutoOff;
+  portENTER_CRITICAL(&s_mux);
+  nextAutoOff = s_autoOff;
+  portEXIT_CRITICAL(&s_mux);
+  if (ch.autoOn >= 0) nextAutoOff = (ch.autoOn == 0);
 
   Preferences p;
   if (!p.begin(kNs, false)) { memset(next.privKey, 0, sizeof(next.privKey)); *err = "NVS acilamadi"; return false; }
@@ -400,16 +555,19 @@ bool wg_apply_config(const WgCfgChange& ch, const char** err) {
   w &= p.putString("allow", next.allowed) > 0;
   w &= p.putUShort("ka", next.keepalive) > 0;
   p.putUChar("guard", 0);  // yeni ayar: cokme korumasi sifirlanir
+  w &= p.putBool("aoff", nextAutoOff) > 0;
   p.end();
   if (!w) { memset(next.privKey, 0, sizeof(next.privKey)); *err = "NVS yazilamadi"; return false; }
 
   portENTER_CRITICAL(&s_mux);
   s_cfg = next;
+  s_autoOff = nextAutoOff;
   s_gen++;
   s_failures = 0;
   portEXIT_CRITICAL(&s_mux);
-  LogOut.printf("[WG] Ayar kaydedildi: %s, adres %s, AllowedIPs %s, anahtar %s\n", next.on ? "acik" : "kapali",
-                next.address, next.allowed, next.privKey[0] ? "ayarli" : "yok");
+  LogOut.printf("[WG] Ayar kaydedildi: otomatik %s, elle %s (adres %s, AllowedIPs %s, anahtar %s)\n",
+                nextAutoOff ? "kapali" : "acik", next.on ? "acik" : "kapali", next.address, next.allowed,
+                next.privKey[0] ? "ayarli" : "yok");
   memset(next.privKey, 0, sizeof(next.privKey));
   return true;
 }
@@ -418,10 +576,17 @@ void wg_status_json(char* out, size_t outLen) {
   if (out == nullptr || outLen == 0) return;
   Config c;
   const char* phase;
-  bool running, up;
+  const char* mode;
+  bool running, up, autoOff;
   uint32_t failures, upSince, hb, ha;
+  SrvCfg sv;
+  char apub[kKeyB64Len + 1];
   portENTER_CRITICAL(&s_mux);
   c = s_cfg;
+  sv = s_srv;
+  mode = s_mode;
+  autoOff = s_autoOff;
+  memcpy(apub, s_autoPub, sizeof(apub));
   phase = s_phase;
   running = s_running;
   up = s_peerUp;
@@ -435,10 +600,16 @@ void wg_status_json(char* out, size_t outLen) {
   // Alanlar dogrulanmis karakter kumesinden (base64 / IPv4 / host); JSON kacisi gerekmez ama emin olmak icin filtrele.
   auto safe = [](char* s) { for (; *s; ++s) if (*s == '"' || *s == '\\' || (unsigned char)*s < 0x20) *s = '?'; };
   safe(c.peerPub); safe(c.address); safe(c.endpoint); safe(c.allowed);
+  safe(sv.addr); safe(sv.ep); safe(apub);
+  // 1.1.79: mode (otomatik/elle/yok/kapali), auto (otomatik tunel izni), devicePub (cihazin ACIK anahtari),
+  // srvAddr/srvEp (sunucudan gelen). Elle alanlar (on, peerPub, address...) 1.1.78 ile ayni.
   snprintf(out, outLen,
-           "{\"on\":%s,\"privSet\":%s,\"peerPub\":\"%s\",\"address\":\"%s\",\"endpoint\":\"%s\",\"port\":%u,"
+           "{\"mode\":\"%s\",\"auto\":%s,\"devicePub\":\"%s\",\"srvAddr\":\"%s\",\"srvEp\":\"%s\",\"srvPort\":%u,"
+           "\"on\":%s,\"privSet\":%s,\"peerPub\":\"%s\",\"address\":\"%s\",\"endpoint\":\"%s\",\"port\":%u,"
            "\"allowed\":\"%s\",\"keepalive\":%u,\"phase\":\"%s\",\"running\":%s,\"up\":%s,\"failures\":%lu,"
            "\"upSec\":%ld,\"heapBefore\":%lu,\"heapAfter\":%lu,\"defaultPassword\":%s}",
+           mode, autoOff ? "false" : "true", apub, sv.valid ? sv.addr : "", sv.valid ? sv.ep : "",
+           sv.valid ? (unsigned)sv.port : 0u,
            c.on ? "true" : "false", privSet ? "true" : "false", c.peerPub, c.address, c.endpoint, (unsigned)c.port,
            c.allowed, (unsigned)c.keepalive, phase, running ? "true" : "false", up ? "true" : "false",
            (unsigned long)failures, running ? (long)((millis() - upSince) / 1000UL) : -1L, (unsigned long)hb,

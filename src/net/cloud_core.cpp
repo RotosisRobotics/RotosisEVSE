@@ -1,4 +1,5 @@
 #include "cloud_core.h"
+#include "wg_core.h"
 
 #include <ArduinoJson.h>
 #include <math.h>
@@ -220,6 +221,13 @@ int build_diag_json(char* out, size_t cap, const Diag& d) {
     if (k < 0 || (size_t)(n + k) >= cap) { out[0] = '\0'; return -1; }
     n += k;
   }
+  if (d.wgPub != nullptr && evse_wg::valid_key_b64(d.wgPub)) {
+    const char* h = (d.wgH != nullptr && evse_wg::valid_hash(d.wgH)) ? d.wgH : "";
+    int k = snprintf(out + n, cap - n, ",\"wg\":{\"pub\":\"%s\",\"h\":\"%s\",\"up\":%s}", d.wgPub, h,
+                     d.wgUp ? "true" : "false");
+    if (k < 0 || (size_t)(n + k) >= cap) { out[0] = '\0'; return -1; }
+    n += k;
+  }
   if (d.cpValid) {
     int k = snprintf(out + n, cap - n, ",\"cpHigh\":%.2f,\"cpLow\":%.2f,\"adcHigh\":%.1f,\"adcLow\":%.1f",
                      finiteOr0(d.cpHigh), finiteOr0(d.cpLow), finiteOr0(d.adcHigh), finiteOr0(d.adcLow));
@@ -321,6 +329,30 @@ bool parse_poll_response(const char* body, size_t len, PollResponse& out) {
     out.activeSession = asV.as<bool>();
     JsonVariantConst sidV = doc["sessionId"];
     out.sessionId = (out.activeSession && sidV.is<int64_t>()) ? sidV.as<int64_t>() : 0;
+  }
+  // fw 1.1.79+: tunel ayari (istege bagli). Gecersiz/eksikse yok sayilir; yanit yine gecerlidir.
+  JsonVariantConst wg = doc["wg"];
+  if (wg.is<JsonObjectConst>()) {
+    const char* a = wg["addr"] | "";
+    const char* p = wg["pub"] | "";
+    const char* e = wg["ep"] | "";
+    const char* al = wg["allow"] | "";
+    const char* h = wg["h"] | "";
+    long port = wg["port"].is<long>() ? wg["port"].as<long>() : -1;
+    long ka = wg["ka"].is<long>() ? wg["ka"].as<long>() : -1;
+    if (strlen(a) < sizeof(out.wgAddr) && strlen(p) < sizeof(out.wgPub) && strlen(e) < sizeof(out.wgEp) &&
+        strlen(al) < sizeof(out.wgAllow) && strlen(h) < sizeof(out.wgH) && port >= 1 && port <= 65535 &&
+        ka >= 0 && ka <= evse_wg::kKeepaliveMax && evse_wg::valid_hash(h) &&
+        evse_wg::validate_peer(a, p, e, (uint16_t)port, al, (uint16_t)ka, nullptr)) {
+      out.hasWg = true;
+      snprintf(out.wgAddr, sizeof(out.wgAddr), "%s", a);
+      snprintf(out.wgPub, sizeof(out.wgPub), "%s", p);
+      snprintf(out.wgEp, sizeof(out.wgEp), "%s", e);
+      snprintf(out.wgAllow, sizeof(out.wgAllow), "%s", al);
+      snprintf(out.wgH, sizeof(out.wgH), "%s", h);
+      out.wgPort = (uint16_t)port;
+      out.wgKa = (uint16_t)ka;
+    }
   }
   JsonVariantConst cmd = doc["cmd"];
   if (cmd.isNull()) return true;

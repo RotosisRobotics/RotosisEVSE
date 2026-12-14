@@ -23,7 +23,15 @@ struct WgCfgChange {
   int32_t port = -1;
   const char* allowed = nullptr;
   int32_t keepalive = -1;
+  int autoOn = -1;             // 1.1.79: -1 degismez, 0 otomatik tunel kapali, 1 acik (varsayilan acik)
 };
+
+// fw 1.1.79 otomatik tunel (bulut gorevi kullanir):
+// Cihazin ACIK anahtari, sunucu ayarinin ozeti ("" = yok) ve el sikisma durumu (yoklamaya eklenir).
+void wg_report(char* pub, size_t pubLen, char* h, size_t hLen, bool* up);
+// Sunucunun yoklama yanitinda verdigi ayar. Tam dogrulanir; degistiyse NVS'ye yazilir ve tunel yeniden kurulur.
+bool wg_apply_server_config(const char* addr, const char* peerPub, const char* ep, uint16_t port,
+                            const char* allow, uint16_t ka, const char* h);
 // Dogrulayip NVS'ye yazar; gorev yeni ayarla tuneli yeniden kurar. Hata: err (ASCII).
 bool wg_apply_config(const WgCfgChange& ch, const char** err);
 

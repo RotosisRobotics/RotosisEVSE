@@ -75,19 +75,32 @@ static void test_start_block() {
   Config c = good();
   uint32_t sta = 0xC0A80179u;  // 192.168.1.121
   uint32_t m24 = 0xFFFFFF00u;
-  TEST_ASSERT_EQUAL_INT((int)StartBlock::None, (int)start_block(c, true, false, true, true, sta, m24, false));
+  TEST_ASSERT_EQUAL_INT((int)StartBlock::None, (int)start_block(c, true, true, true, sta, m24, false));
   Config off = good(); off.on = false;
-  TEST_ASSERT_EQUAL_INT((int)StartBlock::Off, (int)start_block(off, true, false, true, true, sta, m24, false));
-  TEST_ASSERT_EQUAL_INT((int)StartBlock::ConfigInvalid, (int)start_block(c, false, false, true, true, sta, m24, false));
-  TEST_ASSERT_EQUAL_INT((int)StartBlock::DefaultPassword, (int)start_block(c, true, true, true, true, sta, m24, false));
-  TEST_ASSERT_EQUAL_INT((int)StartBlock::NoWifi, (int)start_block(c, true, false, false, true, 0, 0, false));
-  TEST_ASSERT_EQUAL_INT((int)StartBlock::NoTime, (int)start_block(c, true, false, true, false, sta, m24, false));
+  TEST_ASSERT_EQUAL_INT((int)StartBlock::Off, (int)start_block(off, true, true, true, sta, m24, false));
+  TEST_ASSERT_EQUAL_INT((int)StartBlock::ConfigInvalid, (int)start_block(c, false, true, true, sta, m24, false));
+  // 1.1.79: varsayilan parola sarti yok
+  TEST_ASSERT_EQUAL_INT((int)StartBlock::NoWifi, (int)start_block(c, true, false, true, 0, 0, false));
+  TEST_ASSERT_EQUAL_INT((int)StartBlock::NoTime, (int)start_block(c, true, true, false, sta, m24, false));
   // Yerel Wi-Fi 10.77.0.0/24 ya da 10.0.0.0/8 ise cakisma
-  TEST_ASSERT_EQUAL_INT((int)StartBlock::SubnetClash, (int)start_block(c, true, false, true, true, 0x0A4D0005u, m24, false));
-  TEST_ASSERT_EQUAL_INT((int)StartBlock::SubnetClash, (int)start_block(c, true, false, true, true, 0x0A010203u, 0xFF000000u, false));
-  TEST_ASSERT_EQUAL_INT((int)StartBlock::None, (int)start_block(c, true, false, true, true, 0x0A4E0005u, m24, false));
-  TEST_ASSERT_EQUAL_INT((int)StartBlock::Backoff, (int)start_block(c, true, false, true, true, sta, m24, true));
+  TEST_ASSERT_EQUAL_INT((int)StartBlock::SubnetClash, (int)start_block(c, true, true, true, 0x0A4D0005u, m24, false));
+  TEST_ASSERT_EQUAL_INT((int)StartBlock::SubnetClash, (int)start_block(c, true, true, true, 0x0A010203u, 0xFF000000u, false));
+  TEST_ASSERT_EQUAL_INT((int)StartBlock::None, (int)start_block(c, true, true, true, 0x0A4E0005u, m24, false));
+  TEST_ASSERT_EQUAL_INT((int)StartBlock::Backoff, (int)start_block(c, true, true, true, sta, m24, true));
   TEST_ASSERT_EQUAL_STRING("varsayilan_parola", block_name(StartBlock::DefaultPassword));
+}
+
+static void test_peer_and_hash() {
+  const char* err = "";
+  TEST_ASSERT_TRUE_MESSAGE(validate_peer("10.77.0.11", kKeyB, "130.162.224.213", 51820, "10.77.0.0/24", 25, &err), err);
+  TEST_ASSERT_FALSE(validate_peer("10.77.0.11", "x", "130.162.224.213", 51820, "10.77.0.0/24", 25, &err));
+  TEST_ASSERT_FALSE(validate_peer("10.77.0.11", kKeyB, "130.162.224.213", 51820, "0.0.0.0/0", 25, &err));
+  TEST_ASSERT_FALSE(validate_peer("10.78.0.11", kKeyB, "130.162.224.213", 51820, "10.77.0.0/24", 25, &err));
+  TEST_ASSERT_FALSE(validate_peer("10.77.0.11", kKeyB, "a;rm -rf", 51820, "10.77.0.0/24", 25, &err));
+  TEST_ASSERT_TRUE(valid_hash("0a1b2c3d"));
+  TEST_ASSERT_FALSE(valid_hash(""));
+  TEST_ASSERT_FALSE(valid_hash("0A1B"));                 // buyuk harf yok
+  TEST_ASSERT_FALSE(valid_hash("0123456789abcdef0"));    // 17
 }
 
 static void test_retry() {
@@ -102,6 +115,7 @@ int main(int, char**) {
   RUN_TEST(test_key_and_ip_parsing);
   RUN_TEST(test_validate);
   RUN_TEST(test_start_block);
+  RUN_TEST(test_peer_and_hash);
   RUN_TEST(test_retry);
   return UNITY_END();
 }

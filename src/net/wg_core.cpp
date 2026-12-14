@@ -93,18 +93,36 @@ bool validate(const Config& c, const char** err) {
   if (!valid_key_b64(c.privKey)) { *err = "Ozel anahtar 44 karakter base64 olmali"; return false; }
   if (!valid_key_b64(c.peerPub)) { *err = "Sunucu acik anahtari 44 karakter base64 olmali"; return false; }
   if (strcmp(c.privKey, c.peerPub) == 0) { *err = "Ozel anahtar ile sunucu anahtari ayni olamaz"; return false; }
+  return validate_peer(c.address, c.peerPub, c.endpoint, c.port, c.allowed, c.keepalive, err);
+}
+
+bool validate_peer(const char* address, const char* peerPub, const char* endpoint, uint16_t port,
+                   const char* allowed, uint16_t keepalive, const char** err) {
+  const char* dummy;
+  if (err == nullptr) err = &dummy;
+  *err = "";
+  if (!valid_key_b64(peerPub)) { *err = "Sunucu acik anahtari 44 karakter base64 olmali"; return false; }
   uint32_t addr, net;
   uint8_t pfx;
-  if (!parse_ipv4(c.address, &addr)) { *err = "Tunel adresi IPv4 olmali (ornek 10.77.0.10)"; return false; }
-  if (!parse_cidr(c.allowed, &net, &pfx)) { *err = "AllowedIPs ornek 10.77.0.0/24 (en genis /8, 0.0.0.0/0 yok)"; return false; }
+  if (!parse_ipv4(address, &addr)) { *err = "Tunel adresi IPv4 olmali (ornek 10.77.0.10)"; return false; }
+  if (!parse_cidr(allowed, &net, &pfx)) { *err = "AllowedIPs ornek 10.77.0.0/24 (en genis /8, 0.0.0.0/0 yok)"; return false; }
   uint32_t m = prefix_mask(pfx);
   if ((addr & m) != net) { *err = "Tunel adresi AllowedIPs agi icinde olmali"; return false; }
   if (addr == net || (pfx < 31 && addr == (net | ~m))) { *err = "Tunel adresi ag/yayin adresi olamaz"; return false; }
-  if (!valid_host(c.endpoint)) { *err = "Uc nokta IPv4 ya da alan adi olmali"; return false; }
+  if (!valid_host(endpoint)) { *err = "Uc nokta IPv4 ya da alan adi olmali"; return false; }
   uint32_t ep;
-  if (parse_ipv4(c.endpoint, &ep) && (ep & m) == net) { *err = "Uc nokta tunel agi icinde olamaz"; return false; }
-  if (c.port == 0) { *err = "Port 1-65535 olmali"; return false; }
-  if (c.keepalive > kKeepaliveMax) { *err = "Keepalive 0-3600 sn olmali"; return false; }
+  if (parse_ipv4(endpoint, &ep) && (ep & m) == net) { *err = "Uc nokta tunel agi icinde olamaz"; return false; }
+  if (port == 0) { *err = "Port 1-65535 olmali"; return false; }
+  if (keepalive > kKeepaliveMax) { *err = "Keepalive 0-3600 sn olmali"; return false; }
+  return true;
+}
+
+bool valid_hash(const char* s) {
+  if (s == nullptr) return false;
+  size_t n = strlen(s);
+  if (n == 0 || n > 16) return false;
+  for (size_t i = 0; i < n; ++i)
+    if (!((s[i] >= '0' && s[i] <= '9') || (s[i] >= 'a' && s[i] <= 'f'))) return false;
   return true;
 }
 
@@ -122,11 +140,10 @@ const char* block_name(StartBlock b) {
   return "?";
 }
 
-StartBlock start_block(const Config& c, bool configValid, bool defaultPassword, bool wifiUp, bool timeValid,
+StartBlock start_block(const Config& c, bool configValid, bool wifiUp, bool timeValid,
                        uint32_t staIp, uint32_t staMask, bool inBackoff) {
   if (!c.on) return StartBlock::Off;
   if (!configValid) return StartBlock::ConfigInvalid;
-  if (defaultPassword) return StartBlock::DefaultPassword;
   if (!wifiUp) return StartBlock::NoWifi;
   if (!timeValid) return StartBlock::NoTime;
   uint32_t net;

@@ -17,6 +17,7 @@
 #include "io/relay.h"
 #include "io/relay_core.h"
 #include "schedule.h"
+#include "wg_tunnel.h"
 
 using namespace evse_cloud;
 
@@ -478,6 +479,15 @@ void cloudTask(void*) {
     dg.adcHigh = s_adcHigh;
     dg.adcLow = s_adcLow;
     portEXIT_CRITICAL(&s_mux);
+    // fw 1.1.79: otomatik tunel - cihazin ACIK anahtari + sunucu ayar ozeti + el sikisma durumu
+    char wgPub[45] = "", wgH[17] = "";
+    bool wgUp = false;
+    wg_report(wgPub, sizeof(wgPub), wgH, sizeof(wgH), &wgUp);
+    if (wgPub[0]) {
+      dg.wgPub = wgPub;
+      dg.wgH = wgH;
+      dg.wgUp = wgUp;
+    }
     int el = build_diag_json(extra, sizeof(extra), dg);
     if (el < 0) { el = 0; extra[0] = '\0'; }
     uint32_t logLast = logSent;
@@ -529,6 +539,9 @@ void cloudTask(void*) {
     if (parsedOk) {
       if (ack.has) s_tracker.on_ack_delivered(ack.id);
       logSent = logLast;  // bu yoklamadaki log satirlari teslim edildi
+      // Sunucunun atadigi tunel ayari (cloud_core'da tam dogrulandi); degistiyse NVS'ye yazilir.
+      if (resp.hasWg)
+        wg_apply_server_config(resp.wgAddr, resp.wgPub, resp.wgEp, resp.wgPort, resp.wgAllow, resp.wgKa, resp.wgH);
       // Yalnizca bu yanitta gelen (sunucuda hala gecerli) komut uygulanir.
       if (resp.hasCmd) handleCommand(resp);
     }

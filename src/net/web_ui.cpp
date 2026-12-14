@@ -1100,7 +1100,7 @@ static const char MANIFEST_JSON[] PROGMEM = R"JSON(
 )JSON";
 
 static const char SERVICE_WORKER_JS[] PROGMEM = R"JS(
-const CACHE_NAME = "evse-pwa-v12";
+const CACHE_NAME = "evse-pwa-v13";
 const ASSETS = ["/", "/manifest.json", "/app-icon.svg", "/vehicle-top-art.svg", "/togg-arac-v2.webp"];
 
 self.addEventListener("install", (event) => {
@@ -1454,8 +1454,10 @@ tr:last-child td{border-bottom:0}
     <div class="satir"><button onclick="wakeSave()">Kaydet</button></div>
     <p class="not" style="margin:10px 0 0">Liste bitince son yöntem tekrarlanır. Durum: <span id="wakeNow">-</span></p></div>
   <div class="kart genis" id="wgBox"><h2>WireGuard tüneli <span class="s rozet" id="wgTag">-</span></h2>
-    <p class="not">Yalnız tünel ağı (AllowedIPs) için; bulut ve internet Wi-Fi'den gider. Varsayılan parola duruyorsa tünel açılmaz. Özel anahtar geri gösterilmez: boş bırakılırsa kayıtlı anahtar korunur.</p>
-    <label class="ck"><input type="checkbox" id="wgOn">Tünel açık</label>
+    <p class="not">Tünel otomatik kurulur: cihaz kendi anahtarını üretir, şarj sunucusu adres ve sunucu bilgisini verir. Yalnız tünel ağı (AllowedIPs) tünelden gider; bulut ve internet Wi-Fi'den. Aşağıdaki elle ayar yalnız sunucu ayarı yokken kullanılır; özel anahtar geri gösterilmez.</p>
+    <p class="not" style="margin:4px 0">Mod: <b id="wgMode">-</b> · Adres: <span id="wgSrvAddr">-</span> · Cihaz açık anahtarı: <code id="wgDevPub">-</code></p>
+    <label class="ck"><input type="checkbox" id="wgAuto">Otomatik tünel (sunucudan)</label>
+    <label class="ck"><input type="checkbox" id="wgOn">Elle ayar açık</label>
     <div class="f">
       <div><label for="wgPriv">Cihaz özel anahtarı <span id="wgPrivSet"></span></label><input id="wgPriv" type="password" autocomplete="off" spellcheck="false" maxlength="44" placeholder="boş = değiştirme"></div>
       <div><label for="wgPub">Sunucu açık anahtarı</label><input id="wgPub" spellcheck="false" maxlength="44"></div>
@@ -1754,13 +1756,14 @@ function fullClear(){fullPost({clear:true},'Kilit kaldırıldı');}
 
 /* --- WireGuard (/api/wg) --- ozel anahtar hic doldurulmaz/gosterilmez */
 let wgDirty=false;
-['wgOn','wgPriv','wgPub','wgAddr','wgEp','wgPort','wgAllow','wgKa'].forEach(i=>$(i).addEventListener('input',()=>{wgDirty=true;}));
-function renderWg(w,force){if(!w)return;const tg=$('wgTag');tg.className='s rozet '+(w.on?(w.up?'iyi':'uyari'):'');tg.textContent=w.on?(w.up?'Bağlı':'Açık'):'Kapalı';
-  T('wgNow',w.phase+(w.up?' · '+w.upSec+' sn':'')+(w.defaultPassword?' · önce panel parolasını değiştirin':''));T('wgPrivSet',w.privSet?'(kayıtlı)':'(yok)');
-  if(wgDirty&&!force)return;setInput('wgOn',!!w.on,true);setInput('wgPriv','',true);setInput('wgPub',w.peerPub||'',true);setInput('wgAddr',w.address||'',true);
+['wgAuto','wgOn','wgPriv','wgPub','wgAddr','wgEp','wgPort','wgAllow','wgKa'].forEach(i=>$(i).addEventListener('input',()=>{wgDirty=true;}));
+function renderWg(w,force){if(!w)return;const act=w.mode==='otomatik'||w.mode==='elle';const tg=$('wgTag');tg.className='s rozet '+(act?(w.up?'iyi':'uyari'):'');tg.textContent=act?(w.up?'Bağlı':'Kuruluyor'):'Kapalı';
+  T('wgNow',w.phase+(w.up?' · '+w.upSec+' sn':''));T('wgPrivSet',w.privSet?'(kayıtlı)':'(yok)');
+  T('wgMode',w.mode||'-');T('wgSrvAddr',w.srvAddr||'-');T('wgDevPub',w.devicePub||'-');
+  if(wgDirty&&!force)return;setInput('wgAuto',w.auto!==false,true);setInput('wgOn',!!w.on,true);setInput('wgPriv','',true);setInput('wgPub',w.peerPub||'',true);setInput('wgAddr',w.address||'',true);
   setInput('wgEp',w.endpoint||'',true);setInput('wgPort',w.port||51820,true);setInput('wgAllow',w.allowed||'10.77.0.0/24',true);setInput('wgKa',w.keepalive,true);}
 function loadWg(){getJSON('/api/wg').then(w=>renderWg(w,false)).catch(()=>{});}
-function wgSave(){const b={on:$('wgOn').checked,peerPub:$('wgPub').value.trim(),address:$('wgAddr').value.trim(),endpoint:$('wgEp').value.trim(),
+function wgSave(){const b={auto:$('wgAuto').checked,on:$('wgOn').checked,peerPub:$('wgPub').value.trim(),address:$('wgAddr').value.trim(),endpoint:$('wgEp').value.trim(),
   port:Math.round(num($('wgPort').value)),allowed:$('wgAllow').value.trim(),keepalive:Math.round(num($('wgKa').value))};
   const pk=$('wgPriv').value.trim();if(pk)b.privKey=pk;
   api('/api/wg',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)})
@@ -3123,7 +3126,7 @@ static void handleApiWakePost() {
 static void handleApiWgGet() {
   noteWebActivity();
   if (!requireAdminAuth()) return;
-  char out[512];
+  static char out[900];  // web gorevi tek: statik
   wg_status_json(out, sizeof(out));
   sendJsonNoStore(200, out[0] ? out : "{}");
   noteHttpResponseSent();
@@ -3156,6 +3159,11 @@ static void handleApiWgPost() {
     *s.dst = v.as<const char*>();
   }
   ch.clearPrivKey = doc["clearPrivKey"] | false;
+  v = doc["auto"];
+  if (!v.isNull()) {
+    if (!v.is<bool>()) { sendJsonNoStore(400, "{\"error\":\"auto true/false olmali\"}"); return; }
+    ch.autoOn = v.as<bool>() ? 1 : 0;
+  }
   v = doc["port"];
   if (!v.isNull()) { if (!v.is<long>()) { sendJsonNoStore(400, "{\"error\":\"port sayi olmali\"}"); return; } ch.port = (int32_t)v.as<long>(); }
   v = doc["keepalive"];
@@ -3169,7 +3177,7 @@ static void handleApiWgPost() {
     sendJsonNoStore(400, out);
     return;
   }
-  char out[512];
+  static char out[900];
   wg_status_json(out, sizeof(out));
   sendJsonNoStore(200, out[0] ? out : "{}");
   noteHttpResponseSent();

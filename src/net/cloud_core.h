@@ -121,6 +121,11 @@ struct Diag {
   // fw 1.1.77+: CP olcumu (pilot_get), V ve ADC
   bool cpValid = false;
   float cpHigh = 0, cpLow = 0, adcHigh = 0, adcLow = 0;
+  // fw 1.1.79+: otomatik tunel. wgPub: cihazin WireGuard ACIK anahtari (ozel anahtar asla).
+  // wgH: cihazdaki sunucu ayarinin ozeti (yoksa ""); sunucu farkliysa yanitta "wg" ayarini yollar.
+  const char* wgPub = nullptr;
+  const char* wgH = nullptr;
+  bool wgUp = false;
 };
 // ",\"diag\":{\"rst\":..,\"rssi\":..,\"up\":..,\"boot\":\"xxxxxxxx\",\"caps\":[\"calib\",\"reboot\",\"log\",\"ota\"]
 //   [,\"ota\":{\"st\":..,\"err\":..,\"rv\":..}][,\"cpHigh\":..,\"cpLow\":..,\"adcHigh\":..,\"adcLow\":..]}"
@@ -149,6 +154,16 @@ struct PollResponse {
   int64_t sessionId = 0;  // activeSession iken (yoksa 0)
   CalibCmd calib;         // type == Calib
   uint32_t logSince = 0;  // type == Log: bu siradan sonraki satirlar yeniden gonderilir
+  // fw 1.1.79+: sunucunun atadigi tunel ayari (yalniz cihaz wgPub bildirmisse ve ozet farkliysa gelir).
+  // hasWg yalnizca TUM alanlar dogrulanmissa true (evse_wg::validate_peer + valid_hash).
+  bool hasWg = false;
+  char wgAddr[16] = "";
+  char wgPub[45] = "";
+  char wgEp[64] = "";
+  uint16_t wgPort = 0;
+  char wgAllow[19] = "";
+  uint16_t wgKa = 0;
+  char wgH[17] = "";
 };
 
 // Yanit JSON'unu ayristirir. Bicim bozuksa false.

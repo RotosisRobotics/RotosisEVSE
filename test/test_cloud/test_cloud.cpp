@@ -793,6 +793,70 @@ static void test_build_log_json() {
   TEST_ASSERT_EQUAL_STRING("", out);
 }
 
+// ---- fw 1.1.79: otomatik tunel ----
+static const char* kWgKey = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA=";  // sahte
+
+static void test_parse_wg_config() {
+  PollResponse r;
+  char ok[512];
+  snprintf(ok, sizeof(ok),
+           "{\"ok\":true,\"t\":1,\"cmd\":null,\"activeSession\":false,\"sessionId\":null,"
+           "\"wg\":{\"addr\":\"10.77.0.11\",\"pub\":\"%s\",\"ep\":\"130.162.224.213\",\"port\":51820,"
+           "\"allow\":\"10.77.0.0/24\",\"ka\":25,\"h\":\"0a1b2c3d\"}}", kWgKey);
+  TEST_ASSERT_TRUE(parse_poll_response(ok, strlen(ok), r));
+  TEST_ASSERT_TRUE(r.hasWg);
+  TEST_ASSERT_EQUAL_STRING("10.77.0.11", r.wgAddr);
+  TEST_ASSERT_EQUAL_STRING(kWgKey, r.wgPub);
+  TEST_ASSERT_EQUAL_UINT16(51820, r.wgPort);
+  TEST_ASSERT_EQUAL_UINT16(25, r.wgKa);
+  TEST_ASSERT_EQUAL_STRING("0a1b2c3d", r.wgH);
+  TEST_ASSERT_TRUE(strlen(ok) < 1024);
+  // Gecersiz alanlar: tunel ayari yok sayilir, yanit yine gecerli (eski davranis)
+  const char* bads[] = {
+      "\"addr\":\"10.77.0.11\",\"pub\":\"kisa\",\"ep\":\"1.2.3.4\",\"port\":51820,\"allow\":\"10.77.0.0/24\",\"ka\":25,\"h\":\"ab\"",
+      "\"addr\":\"10.77.0.11\",\"pub\":\"PUB\",\"ep\":\"1.2.3.4\",\"port\":51820,\"allow\":\"0.0.0.0/0\",\"ka\":25,\"h\":\"ab\"",
+      "\"addr\":\"10.77.0.11\",\"pub\":\"PUB\",\"ep\":\"x;reboot\",\"port\":51820,\"allow\":\"10.77.0.0/24\",\"ka\":25,\"h\":\"ab\"",
+      "\"addr\":\"10.77.0.11\",\"pub\":\"PUB\",\"ep\":\"1.2.3.4\",\"port\":70000,\"allow\":\"10.77.0.0/24\",\"ka\":25,\"h\":\"ab\"",
+      "\"addr\":\"10.77.0.11\",\"pub\":\"PUB\",\"ep\":\"1.2.3.4\",\"port\":51820,\"allow\":\"10.77.0.0/24\",\"ka\":25,\"h\":\"XYZ\"",
+  };
+  for (const char* b : bads) {
+    char body[512], frag[300];
+    snprintf(frag, sizeof(frag), "%s", b);
+    char* p = strstr(frag, "PUB");
+    char fixed[300];
+    if (p) { *p = '\0'; snprintf(fixed, sizeof(fixed), "%s%s%s", frag, kWgKey, p + 3); } else snprintf(fixed, sizeof(fixed), "%s", frag);
+    snprintf(body, sizeof(body), "{\"ok\":true,\"t\":1,\"cmd\":null,\"wg\":{%s}}", fixed);
+    TEST_ASSERT_TRUE_MESSAGE(parse_poll_response(body, strlen(body), r), body);
+    TEST_ASSERT_FALSE_MESSAGE(r.hasWg, body);
+  }
+  const char* none = "{\"ok\":true,\"t\":1,\"cmd\":null}";
+  TEST_ASSERT_TRUE(parse_poll_response(none, strlen(none), r));
+  TEST_ASSERT_FALSE(r.hasWg);
+}
+
+static void test_diag_wg() {
+  Diag d;
+  d.rst = "SW";
+  d.wgPub = kWgKey;
+  d.wgH = "0a1b2c3d";
+  d.wgUp = true;
+  char out[512];
+  TEST_ASSERT_TRUE(build_diag_json(out, sizeof(out), d) > 0);
+  char wrap[600];
+  snprintf(wrap, sizeof(wrap), "{\"x\":1%s}", out);
+  StaticJsonDocument<1024> j;
+  TEST_ASSERT_TRUE(deserializeJson(j, wrap) == DeserializationError::Ok);
+  TEST_ASSERT_EQUAL_STRING(kWgKey, j["diag"]["wg"]["pub"].as<const char*>());
+  TEST_ASSERT_EQUAL_STRING("0a1b2c3d", j["diag"]["wg"]["h"].as<const char*>());
+  TEST_ASSERT_TRUE(j["diag"]["wg"]["up"].as<bool>());
+  d.wgH = "ZZ";  // gecersiz ozet -> ""
+  build_diag_json(out, sizeof(out), d);
+  TEST_ASSERT_NOT_NULL(strstr(out, "\"h\":\"\""));
+  d.wgPub = "kisa";  // gecersiz anahtar -> wg alani hic yok
+  build_diag_json(out, sizeof(out), d);
+  TEST_ASSERT_NULL(strstr(out, "\"wg\""));
+}
+
 static void test_build_json_extra_and_compat() {
   Telemetry t;
   t.state = 'B';
@@ -827,6 +891,8 @@ int main(int, char**) {
   RUN_TEST(test_diag_and_escape);
   RUN_TEST(test_build_log_json);
   RUN_TEST(test_build_json_extra_and_compat);
+  RUN_TEST(test_parse_wg_config);
+  RUN_TEST(test_diag_wg);
   RUN_TEST(test_backoff);
   RUN_TEST(test_config_validation);
   RUN_TEST(test_build_json_basic_and_ack);

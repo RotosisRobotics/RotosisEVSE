@@ -41,12 +41,17 @@ struct Config {
 
 // Hepsi dogru mu? err: kisa ASCII aciklama.
 bool validate(const Config& c, const char** err);
+// Ozel anahtar haric alanlar (sunucudan gelen otomatik ayar da bununla dogrulanir).
+bool validate_peer(const char* address, const char* peerPub, const char* endpoint, uint16_t port,
+                   const char* allowed, uint16_t keepalive, const char** err);
+// Sunucunun ayar ozeti: 1..16 kucuk hex.
+bool valid_hash(const char* s);
 
 enum class StartBlock : uint8_t {
   None = 0,         // baslatilabilir
   Off,              // kapali
   ConfigInvalid,    // ayar eksik/gecersiz
-  DefaultPassword,  // panel parolasi varsayilan
+  DefaultPassword,  // (1.1.79'dan beri kullanilmiyor; geriye uyum icin duruyor)
   NoWifi,           // istasyon Wi-Fi'si bagli degil
   NoTime,           // NTP saati yok (el sikisma zaman damgasi gerekir)
   SubnetClash,      // AllowedIPs yerel Wi-Fi agiyla cakisiyor
@@ -54,8 +59,9 @@ enum class StartBlock : uint8_t {
 };
 const char* block_name(StartBlock b);
 
-// staNet/staPrefix: istasyon Wi-Fi'sinin agi (host sirasinda) ve prefix'i.
-StartBlock start_block(const Config& c, bool configValid, bool defaultPassword, bool wifiUp, bool timeValid,
+// staIp/staMask: istasyon Wi-Fi'sinin adresi ve maskesi (host sirasinda).
+// 1.1.79: "varsayilan panel parolasi" sarti KALDIRILDI (Mustafa Bey karari; tunel otomatik kurulur).
+StartBlock start_block(const Config& c, bool configValid, bool wifiUp, bool timeValid,
                        uint32_t staIp, uint32_t staMask, bool inBackoff);
 
 // Basarisiz baslatma denemeleri arasi bekleme: 5 sn * 2^n, en cok 300 sn.
