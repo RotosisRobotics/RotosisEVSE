@@ -62,6 +62,15 @@ uint32_t s_cmdLogSince = 0;      // type == Log
 // Yeniden baslatma: 0 yok, 1 kabul edildi (ack bekleniyor), 2 baslat (ana dongu guvenli anda yapar).
 uint8_t s_rebootState = 0;
 uint32_t s_rebootArmedAtMs = 0;
+// Bekleyen eylem: Reboot ya da Ota (fw 1.1.77: OTA kurulumu ayni guvenli akisla tetiklenir)
+CmdType s_rebootKind = CmdType::Reboot;
+// Ana dongu -> gorev: son CP olcumu (cloud_set_cp)
+bool s_cpValid = false;
+float s_cpHigh = 0, s_cpLow = 0, s_adcHigh = 0, s_adcLow = 0;
+// Ana dongu -> gorev: OTA durumu kopyasi (OTA_Manager yalniz ana dongude okunur)
+char s_otaSt[41] = "";
+char s_otaErr[81] = "";
+char s_otaRv[25] = "";
 bool s_logResendPending = false;
 uint32_t s_logResendFrom = 0;
 // Tani (cloud_init'te bir kez)
@@ -179,18 +188,21 @@ bool applyCommand(CmdType type, const CalibCmd& calib, uint32_t logSince, char s
       return false;
 #endif
     }
-    case CmdType::Reboot: {
+    case CmdType::Reboot:
+    case CmdType::Ota: {
+      const char* what = (type == CmdType::Ota) ? "yazilim guncelleme (OTA)" : "yeniden baslatma";
       bool open = relay_contacts_open();
       if (!reboot_allowed(st, open, nowMs)) {
-        LogOut.printf("[CLOUD] Uzaktan yeniden baslatma REDDEDILDI (durum=%c, kontaktor=%s, acik kalma=%lu sn)\n", st,
+        LogOut.printf("[CLOUD] Uzaktan %s REDDEDILDI (durum=%c, kontaktor=%s, acik kalma=%lu sn)\n", what, st,
                       open ? "acik" : "KAPALI", (unsigned long)(nowMs / 1000UL));
         return false;
       }
       portENTER_CRITICAL(&s_mux);
       s_rebootState = 1;
+      s_rebootKind = type;
       s_rebootArmedAtMs = nowMs;
       portEXIT_CRITICAL(&s_mux);
-      LogOut.println("[CLOUD] Uzaktan yeniden baslatma kabul edildi; onay sunucuya gidince baslatilacak");
+      LogOut.printf("[CLOUD] Uzaktan %s kabul edildi; onay sunucuya gidince guvenli anda baslatilacak\n", what);
       return true;
     }
     case CmdType::Log: {
@@ -273,7 +285,7 @@ void collectAppliedResult() {
   bool persisted = persistLast(id, ok);
   LogOut.printf("[CLOUD] Komut id=%lld tip=%s uygulandi, ok=%d%s\n", (long long)id, cmd_type_name(type), ok ? 1 : 0,
                 persisted ? "" : " (NVS kaydi DOGRULANAMADI)");
-  if (type == CmdType::Reboot && ok) {
+  if ((type == CmdType::Reboot || type == CmdType::Ota) && ok) {
     if (persisted) {
       s_rebootAckId = id;
       s_rebootAckWaitMs = millis();
@@ -344,8 +356,8 @@ void cloudTask(void*) {
   static char url[kUrlMax + 24];
   // Govde: temel alanlar (~450) + tani (~130) + log parcasi (<= kLogFragMax). Sunucu siniri 32 KB.
   constexpr size_t kLogFragMax = 1200;
-  static char body[2048];
-  static char extra[192 + kLogFragMax];
+  static char body[2560];
+  static char extra[512 + kLogFragMax];
   static char logRaw[kLogFragMax + 256];
   uint32_t logSent = 0;  // sunucuya teslim edilmis son log satiri (her acilista 0: tampon bastan gider)
   uint32_t usedGen = 0xFFFFFFFFu;
@@ -447,6 +459,25 @@ void cloudTask(void*) {
     dg.rssiValid = true;
     dg.upSec = millis() / 1000UL;
     dg.bootId = s_bootId;
+    // OTA durumu: ana dongude (cloud_set_cp) alinan kopya; OTA_Manager String'lerine gorevden dokunulmaz.
+    char otaSt[sizeof(s_otaSt)], otaErr[sizeof(s_otaErr)], otaRv[sizeof(s_otaRv)];
+    portENTER_CRITICAL(&s_mux);
+    memcpy(otaSt, s_otaSt, sizeof(otaSt));
+    memcpy(otaErr, s_otaErr, sizeof(otaErr));
+    memcpy(otaRv, s_otaRv, sizeof(otaRv));
+    portEXIT_CRITICAL(&s_mux);
+    if (otaSt[0]) {
+      dg.otaSt = otaSt;
+      dg.otaErr = otaErr;
+      dg.otaRv = otaRv;
+    }
+    portENTER_CRITICAL(&s_mux);
+    dg.cpValid = s_cpValid;
+    dg.cpHigh = s_cpHigh;
+    dg.cpLow = s_cpLow;
+    dg.adcHigh = s_adcHigh;
+    dg.adcLow = s_adcLow;
+    portEXIT_CRITICAL(&s_mux);
     int el = build_diag_json(extra, sizeof(extra), dg);
     if (el < 0) { el = 0; extra[0] = '\0'; }
     uint32_t logLast = logSent;
@@ -590,6 +621,30 @@ void cloud_on_vehicle_unplugged() {
   s_softStop = false;        // role zaten birakildi (main.cpp relay_force_off_now)
   s_cloudStopLatched = false;
   s_paused = false;
+}
+
+void cloud_set_cp(float cpHigh, float cpLow, float adcHigh, float adcLow) {
+  static uint32_t lastOtaCopyMs = 0;
+  uint32_t now = millis();
+  if (lastOtaCopyMs == 0 || (uint32_t)(now - lastOtaCopyMs) >= 1000) {
+    lastOtaCopyMs = now ? now : 1;
+    char st[sizeof(s_otaSt)], er[sizeof(s_otaErr)], rv[sizeof(s_otaRv)];
+    snprintf(st, sizeof(st), "%s", OTA_Manager::lastStatusText());
+    snprintf(er, sizeof(er), "%s", OTA_Manager::lastErrorText());
+    snprintf(rv, sizeof(rv), "%s", OTA_Manager::lastRemoteVersion());
+    portENTER_CRITICAL(&s_mux);
+    memcpy(s_otaSt, st, sizeof(st));
+    memcpy(s_otaErr, er, sizeof(er));
+    memcpy(s_otaRv, rv, sizeof(rv));
+    portEXIT_CRITICAL(&s_mux);
+  }
+  portENTER_CRITICAL(&s_mux);
+  s_cpHigh = cpHigh;
+  s_cpLow = cpLow;
+  s_adcHigh = adcHigh;
+  s_adcLow = adcLow;
+  s_cpValid = true;
+  portEXIT_CRITICAL(&s_mux);
 }
 
 bool cloud_active() { return activeNow(); }
@@ -761,15 +816,25 @@ bool cloud_loop(const String& stableState, float ia, float ib, float ic,
     static bool s_deferLogged = false;
     uint8_t rb;
     uint32_t armedAt;
+    CmdType kind;
     portENTER_CRITICAL(&s_mux);
     rb = s_rebootState;
     armedAt = s_rebootArmedAtMs;
+    kind = s_rebootKind;
     portEXIT_CRITICAL(&s_mux);
     if (rb != 0) {
       bool open = relay_contacts_open();
       bool safe = reboot_allowed(st, open, kRebootMinUptimeMs);  // acik kalma suresi kabulde denetlendi
       uint32_t waited = (uint32_t)(nowMs - armedAt);
-      if (rb == 2 && safe) {
+      if (rb == 2 && safe && kind == CmdType::Ota) {
+        // Manifest kontrolu + (yeni surum varsa) kurulum OTA_Manager::loop'ta; sonuc diag.ota ile sunucuya gider.
+        portENTER_CRITICAL(&s_mux);
+        s_rebootState = 0;
+        portEXIT_CRITICAL(&s_mux);
+        s_deferLogged = false;
+        LogOut.printf("[CLOUD] Uzaktan OTA: manifest kontrolu ve kurulum tetiklendi (durum=%c)\n", st);
+        OTA_Manager::triggerInstallNow();
+      } else if (rb == 2 && safe) {
         LogOut.printf("[CLOUD] Uzaktan yeniden baslatma simdi (durum=%c)\n", st);
         delay(200);  // seri/log tamponu bosalsin
         ESP.restart();

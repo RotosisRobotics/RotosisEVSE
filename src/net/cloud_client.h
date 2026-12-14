@@ -26,6 +26,9 @@ bool cloud_loop(const String& stableState, float ia, float ib, float ic,
 // durdurma ve bulut STOP kilidi sifirlanir. Yeni sarj normal baslatma akisini gerektirir.
 void cloud_on_vehicle_unplugged();
 
+// fw 1.1.77+: son CP olcumu (pilot_get) yoklamadaki diag'a eklenir. Ana dongude her tur cagrilir.
+void cloud_set_cp(float cpHigh, float cpLow, float adcHigh, float adcLow);
+
 // Bulut etkin mi (acik + gecerli kod/adres + anahtar ayarli)?
 bool cloud_active();
 bool cloud_require_start();

@@ -895,6 +895,7 @@ void loop()
   // Bulut guvenli modu (requireCloudStart) ve planli sarj (yasakli saat araligi).
   // Ikisi de kapaliyken chargePermit hep true: mevcut davranis degismez.
   bool schedBlocked = sched_loop();
+  cloud_set_cp(m.cpHigh, m.cpLow, m.adcHigh, m.adcLow);
   bool chargePermit = cloud_loop(m.stateStable, ia, ib, ic, powerW, energyKWh, chargeSeconds, schedBlocked);
   if (!chargePermit || g_chargeMode == 2) {  // bulut STOP bu turda geldiyse de hemen kapat
     nextPwmEnabled = false;

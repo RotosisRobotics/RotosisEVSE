@@ -670,6 +670,10 @@ static void test_parse_reboot_and_log() {
   const char* lg2 = "{\"ok\":true,\"t\":1,\"cmd\":{\"id\":1797000202,\"type\":\"log\",\"payload\":{\"since\":-5}}}";
   TEST_ASSERT_TRUE(parse_poll_response(lg2, strlen(lg2), r));
   TEST_ASSERT_EQUAL_UINT32(0, r.logSince);
+  const char* ota = "{\"ok\":true,\"t\":1,\"cmd\":{\"id\":1797000203,\"type\":\"ota\",\"payload\":null}}";
+  TEST_ASSERT_TRUE(parse_poll_response(ota, strlen(ota), r));
+  TEST_ASSERT_EQUAL_INT((int)CmdType::Ota, (int)r.type);
+  TEST_ASSERT_EQUAL_STRING("ota", cmd_type_name(r.type));
   // Bilinmeyen tip: Unknown (ack ok=false), eski davranis
   const char* un = "{\"ok\":true,\"t\":1,\"cmd\":{\"id\":5,\"type\":\"factory_reset\",\"payload\":null}}";
   TEST_ASSERT_TRUE(parse_poll_response(un, strlen(un), r));
@@ -711,8 +715,33 @@ static void test_diag_and_escape() {
   int n = build_diag_json(out, sizeof(out), d);
   TEST_ASSERT_TRUE(n > 0);
   TEST_ASSERT_EQUAL_STRING(
-      ",\"diag\":{\"rst\":\"BROWNOUT\",\"rssi\":-71,\"up\":42,\"boot\":\"a1b2c3d4\",\"caps\":[\"calib\",\"reboot\",\"log\"]}",
+      ",\"diag\":{\"rst\":\"BROWNOUT\",\"rssi\":-71,\"up\":42,\"boot\":\"a1b2c3d4\",\"caps\":[\"calib\",\"reboot\",\"log\",\"ota\"]}",
       out);
+  // 1.1.77: OTA durumu (kacisli) + CP degerleri
+  d.otaSt = "update_available";
+  d.otaErr = "Admin \"onayi\" bekleniyor";
+  d.otaRv = "1.1.77";
+  d.cpValid = true;
+  d.cpHigh = 8.95f;
+  d.cpLow = -11.9f;
+  d.adcHigh = 2875.0f;
+  d.adcLow = 112.5f;
+  char big[512];
+  TEST_ASSERT_TRUE(build_diag_json(big, sizeof(big), d) > 0);
+  char wrap[600];
+  snprintf(wrap, sizeof(wrap), "{\"x\":1%s}", big);
+  StaticJsonDocument<1024> dj;
+  TEST_ASSERT_TRUE(deserializeJson(dj, wrap) == DeserializationError::Ok);
+  TEST_ASSERT_EQUAL_STRING("update_available", dj["diag"]["ota"]["st"].as<const char*>());
+  TEST_ASSERT_EQUAL_STRING("Admin \"onayi\" bekleniyor", dj["diag"]["ota"]["err"].as<const char*>());
+  TEST_ASSERT_EQUAL_STRING("1.1.77", dj["diag"]["ota"]["rv"].as<const char*>());
+  TEST_ASSERT_FLOAT_WITHIN(0.01f, 8.95f, dj["diag"]["cpHigh"].as<float>());
+  TEST_ASSERT_FLOAT_WITHIN(0.01f, -11.9f, dj["diag"]["cpLow"].as<float>());
+  TEST_ASSERT_FLOAT_WITHIN(0.1f, 2875.0f, dj["diag"]["adcHigh"].as<float>());
+  TEST_ASSERT_EQUAL_STRING("ota", dj["diag"]["caps"][3].as<const char*>());
+  TEST_ASSERT_EQUAL_INT(-1, build_diag_json(big, 120, d));  // sigmazsa yarim yazmaz
+  d.otaSt = nullptr;
+  d.cpValid = false;
   d.rst = "x\"y";  // guvensiz -> UNKNOWN
   d.rssiValid = false;
   TEST_ASSERT_TRUE(build_diag_json(out, sizeof(out), d) > 0);

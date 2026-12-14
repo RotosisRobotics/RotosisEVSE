@@ -200,9 +200,35 @@ int build_diag_json(char* out, size_t cap, const Diag& d) {
   char rssi[8] = "null";
   if (d.rssiValid && d.rssi >= -127 && d.rssi <= 0) snprintf(rssi, sizeof(rssi), "%d", d.rssi);
   int n = snprintf(out, cap,
-                   ",\"diag\":{\"rst\":\"%s\",\"rssi\":%s,\"up\":%lu,\"boot\":\"%08lx\",\"caps\":[\"calib\",\"reboot\",\"log\"]}",
+                   ",\"diag\":{\"rst\":\"%s\",\"rssi\":%s,\"up\":%lu,\"boot\":\"%08lx\",\"caps\":[\"calib\",\"reboot\",\"log\",\"ota\"]",
                    rst, rssi, (unsigned long)d.upSec, (unsigned long)d.bootId);
   if (n < 0 || (size_t)n >= cap) { out[0] = '\0'; return -1; }
+  if (d.otaSt != nullptr) {
+    char st[48], er[96], rv[32];
+    const char* e = d.otaErr ? d.otaErr : "";
+    const char* r = d.otaRv ? d.otaRv : "";
+    // Uzun metin kirpilir (yoklama hicbir zaman bu yuzden bozulmasin)
+    size_t sl = strlen(d.otaSt), elen = strlen(e), rl = strlen(r);
+    if (sl > 40) sl = 40;
+    if (elen > 80) elen = 80;
+    if (rl > 24) rl = 24;
+    if (json_escape(st, sizeof(st), d.otaSt, sl) < 0 || json_escape(er, sizeof(er), e, elen) < 0 ||
+        json_escape(rv, sizeof(rv), r, rl) < 0) {
+      st[0] = er[0] = rv[0] = '\0';
+    }
+    int k = snprintf(out + n, cap - n, ",\"ota\":{\"st\":\"%s\",\"err\":\"%s\",\"rv\":\"%s\"}", st, er, rv);
+    if (k < 0 || (size_t)(n + k) >= cap) { out[0] = '\0'; return -1; }
+    n += k;
+  }
+  if (d.cpValid) {
+    int k = snprintf(out + n, cap - n, ",\"cpHigh\":%.2f,\"cpLow\":%.2f,\"adcHigh\":%.1f,\"adcLow\":%.1f",
+                     finiteOr0(d.cpHigh), finiteOr0(d.cpLow), finiteOr0(d.adcHigh), finiteOr0(d.adcLow));
+    if (k < 0 || (size_t)(n + k) >= cap) { out[0] = '\0'; return -1; }
+    n += k;
+  }
+  if ((size_t)n + 2 > cap) { out[0] = '\0'; return -1; }
+  out[n++] = '}';
+  out[n] = '\0';
   return n;
 }
 
@@ -313,6 +339,7 @@ bool parse_poll_response(const char* body, size_t len, PollResponse& out) {
     out.type = CmdType::Calib;
     parse_calib(cmd["payload"], out.calib);  // gecersizse calib.valid=false -> uygulanmaz, ack ok=false
   } else if (strcmp(type, "reboot") == 0) out.type = CmdType::Reboot;
+  else if (strcmp(type, "ota") == 0) out.type = CmdType::Ota;
   else if (strcmp(type, "log") == 0) {
     out.type = CmdType::Log;
     JsonVariantConst sv = cmd["payload"]["since"];
@@ -336,6 +363,7 @@ const char* cmd_type_name(CmdType t) {
     case CmdType::Calib: return "calib";
     case CmdType::Reboot: return "reboot";
     case CmdType::Log: return "log";
+    case CmdType::Ota: return "ota";
     case CmdType::Unknown: return "unknown";
     default: return "none";
   }

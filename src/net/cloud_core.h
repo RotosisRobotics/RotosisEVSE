@@ -86,7 +86,8 @@ int build_poll_json(char* out, size_t outLen, const char* code, const char* secr
 
 // ---- Uzaktan bakim (fw 1.1.76+) ----
 // Calib/Reboot/Log yalnizca sunucu (2026-12+) gonderir; eski sunucu gondermez.
-enum class CmdType : uint8_t { None = 0, Start, Stop, SetLimit, Calib, Reboot, Log, Unknown };
+// Ota (fw 1.1.77+): manifesti kontrol edip yeni surum varsa kurar (OTA_Manager::triggerInstallNow).
+enum class CmdType : uint8_t { None = 0, Start, Stop, SetLimit, Calib, Reboot, Log, Ota, Unknown };
 
 // Akim sensoru (CT) kalibrasyonu. Sira: icalA, icalB, icalC, ioffA, ioffB, ioffC.
 // Sinirlar current_sensor.cpp ile ayni. Aralik disi deger KIRPILMAZ: komut tumden reddedilir.
@@ -113,8 +114,16 @@ struct Diag {
   int rssi = 0;               // dBm
   uint32_t upSec = 0;
   uint32_t bootId = 0;        // her acilista rastgele
+  // fw 1.1.77+: OTA durumu (OTA_Manager lastStatus/lastError/lastRemoteVersion; nullptr = gonderilmez)
+  const char* otaSt = nullptr;
+  const char* otaErr = nullptr;
+  const char* otaRv = nullptr;
+  // fw 1.1.77+: CP olcumu (pilot_get), V ve ADC
+  bool cpValid = false;
+  float cpHigh = 0, cpLow = 0, adcHigh = 0, adcLow = 0;
 };
-// ",\"diag\":{\"rst\":..,\"rssi\":..,\"up\":..,\"boot\":\"xxxxxxxx\",\"caps\":[\"calib\",\"reboot\",\"log\"]}"
+// ",\"diag\":{\"rst\":..,\"rssi\":..,\"up\":..,\"boot\":\"xxxxxxxx\",\"caps\":[\"calib\",\"reboot\",\"log\",\"ota\"]
+//   [,\"ota\":{\"st\":..,\"err\":..,\"rv\":..}][,\"cpHigh\":..,\"cpLow\":..,\"adcHigh\":..,\"adcLow\":..]}"
 // Donus: yazilan uzunluk, yer yetmezse -1 (out bos).
 int build_diag_json(char* out, size_t cap, const Diag& d);
 
